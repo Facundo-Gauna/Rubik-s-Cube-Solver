@@ -272,8 +272,10 @@ body{
 /* custom moves */
 .custom-moves{width:100%;display:flex;flex-direction:column;gap:8px;align-items:center;}
 .custom-btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:12px;}
-.custom-moves-panel{display:flex;gap:8px;width:100%;justify-content:center;align-items:center;padding:6px 4px;}
-.custom-moves-panel input[type='text']{flex:1;padding:10px;border-radius:8px;border:1px solid rgba(0,0,0,0.08);font-size:13px;outline:none;min-width:220px;}
+.custom-moves-panel{display:flex;gap:8px;width:100%;justify-content:center;align-items:center;padding:6px 4px;flex-wrap:wrap;box-sizing:border-box;}
+/* min-width 0 and wrapping: on a narrow panel the buttons go under the box
+   instead of pushing it out of the panel. */
+.custom-moves-panel input[type='text']{flex:1 1 140px;padding:10px;border-radius:8px;border:1px solid rgba(0,0,0,0.08);font-size:13px;outline:none;min-width:0;}
 .custom-moves-panel .small{padding:8px 12px;font-size:13px;border-radius:8px;}
 .custom-moves-panel .small.alt{background:linear-gradient(180deg,#f3f3f3,#e8e8e8);color:#222;border:1px solid rgba(0,0,0,0.06);}
 
@@ -453,8 +455,9 @@ body.dark-mode .action-btn:hover::before{left:100%;}
    SETTINGS: compact layout & gallery pill slider
    ========================= */
 
-/* Prevent internal scroll when settings is open */
-.panel-content.settings-open { overflow-y: hidden !important; }
+/* Settings fit the panel; on a small window the panel scrolls instead of
+   cutting off the last buttons. */
+.panel-content.settings-open { overflow-y: auto !important; overflow-x: hidden !important; }
 
 /* Compact grid for settings */
 .settings-grid {
@@ -769,3 +772,38 @@ body.light-mode .sequence-display{
   color:#0b1a24;
   border: 1px solid rgba(0,0,0,0.06);
 }
+
+/* Scanner messages: own background and text colour, so they read the same in
+   the light and the dark theme. Lines are separated with "\n". The colour
+   rules are strong enough to win over "body.dark-mode ... p" rules. */
+.scan-message{
+  margin:8px 0;padding:10px 14px;border-radius:8px;border-left:5px solid;
+  font-size:1rem;line-height:1.45;text-align:left;white-space:pre-line;
+  max-width:100%;box-sizing:border-box;
+}
+body .panel-content p.scan-message.scan-message-error,
+body p.scan-message.scan-message-error{background:#fdecea;color:#5f1212;border-left-color:#c62828;}
+body .panel-content p.scan-message.scan-message-info,
+body p.scan-message.scan-message-info{background:#e8f1fb;color:#0d3358;border-left-color:#1e6fbf;}
+
+/* Scanner layout: the photos scroll in .scan-body when the panel is small;
+   .scan-footer (colours, message, Next) sits under it and always stays in
+   view, so a message can never cover or push away the Next button. */
+.panel-content > .scan-layout{
+  flex:1 1 auto;min-height:0;align-self:stretch;width:100%;
+  display:flex;flex-direction:column;gap:10px;
+}
+.scan-body{
+  flex:1 1 auto;min-height:0;overflow-y:auto;overflow-x:hidden;
+  display:flex;flex-direction:column;align-items:center;gap:1rem;padding:4px 2px 8px;
+}
+.scan-body > *{flex-shrink:0;}
+.scan-footer{
+  flex:none;display:flex;flex-direction:column;align-items:center;gap:8px;
+  padding-top:8px;border-top:1px solid var(--glass-border);
+}
+.scan-footer .color-buttons-container{margin-top:0;}
+.scan-footer .scan-message{margin:0;width:100%;max-height:7.5em;overflow-y:auto;}
+.scan-footer .calibrate-row{flex-wrap:wrap;margin:0;}
+.scan-footer .action-btn.next-btn{margin:0 auto;}
+.scan-body .image-step2{gap:1rem;}

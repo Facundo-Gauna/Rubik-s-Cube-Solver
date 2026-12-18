@@ -13,8 +13,8 @@ Major responsibilities:
 - Build and render a 3D cube mesh composed of 27 cubies (3x3x3 logical grid).
 - Translate high-level move tokens (e.g. "R", "U'", "F2") into visual
 rotations of the corresponding slice of cubies, including smooth animations.
-- Provide functions to apply sequences, scramble, reset, and export current
-facelet string/state.
+- Provide functions to run sequences, draw a given state, reset, and read
+the colours shown (`colorString()`, used by the tests).
 - Offer user interaction: mouse/touch drag to rotate the whole cube and UI
 controls to rotate faces.
 - Interoperate with the `rubik` object (global) to keep model and view
@@ -27,21 +27,26 @@ rotations; after the rotation completes the meshes are reattached to the
 main cube root and transforms are normalized.
 - Animations use requestAnimationFrame loop integrated with three.js rendering.
 Moves are animated by interpolating rotation angles over time according to
-an easing function, and a queue serializes concurrent move requests.
+an easing function. Only one sequence runs at a time: `sequence()` returns
+false at once when another one is running (`rubik.idle` tells whether the
+cube is free).
 - The rendering pipeline sets devicePixelRatio with a capped maximum to avoid
 extremely large canvases on high-DPI displays.
 
-Synchronization with model (rubik):
-- This module expects a `rubik` global that exposes methods like `move()`,
-`apply_sequence()` or `resetCube()` depending on the rest of the app.
-- When a user triggers a move visually, the module should call `rubik` to
-update the logical cube state and forward the move to the backend motors 
-via pywebview API.
+Synchronization with the robot:
+- Every move goes through `window.pywebview.api.send_sequence(move)`. The
+animation runs while the robot turns; when the backend answers with an
+error the animation is undone, so the screen never shows a move the robot
+did not make. A sequence stops at the first error.
+- When the "U" setting is OFF (the robot has no U motor) each U is shown as
+the 13 moves the robot really makes (see moves.js).
+- Move notation is checked by moves.js (`RubikMoves.parse`), with the same
+rules as the backend and the firmware.
 
 Accessibility & performance:
-- Rendering uses WebGL. Ensure the target environment supports WebGL (modern 
+- Rendering uses WebGL. Ensure the target environment supports WebGL (modern
 browsers / electron / pywebview).
-- For slower machines consider lowering `RENDER_MAX_DPR` or reducing canvas
+- For slower machines consider lowering `MAX_PIXEL_RATIO` or reducing canvas
 resolution to improve framerate.
 
 Extensibility suggestions:
@@ -161,15 +166,10 @@ function initRubik3D(container) {
   // ---------- Create cubelets ----------
   const cubelets = [];
   const STEP = 0.95;
-  let _stickerIdCounter = 0;
-
-  const stickerMeshes = []; // cache of sticker meshes for faster traversal
 
   function makeSticker(material, face) {
     const mesh = new THREE.Mesh(STICKER_GEOMETRY, material);
     mesh.userData.face = face;
-    mesh.userData.stickerId = _stickerIdCounter++;
-    stickerMeshes.push(mesh);
     return mesh;
   }
 
@@ -225,17 +225,9 @@ function initRubik3D(container) {
     }
   }
 
-  // Original mapping array kept for compatibility with backend mapping logic
-  const ORIGINAL_ORDER = [
-    18, 16, 13, 31, 30, 28, 51, 49, 46,
-    19, 32, 52, 11, 27, 44, 6, 25, 39,
-    15, 17, 20, 9, 10, 12, 2, 4, 7,
-    33, 36, 38, 21, 23, 24, 0, 3, 5,
-    40, 37, 35, 45, 43, 42, 53, 50, 48,
-    34, 22, 1, 41, 26, 8, 47, 29, 14
-  ];
-
-  // cached move map used by move/sequence/drawCube functions
+  // Rotation of each move: layer (axis + index) and quarter turns (sign =
+  // direction in three.js, 2 = half turn). Valid notation is checked by
+  // RubikMoves.parse (moves.js) before anything reaches this table.
   const MOVES_MAP = {
     "D": { axis: "y", index: -1, dir: 1 },
     "D'": { axis: "y", index: -1, dir: -1 },
@@ -257,58 +249,6 @@ function initRubik3D(container) {
     "U2": { axis: "y", index: 1, dir: 2 },
   };
 
-  const FACE_ORDER = ['U', 'R', 'F', 'D', 'L', 'B'];
-
-  function computeKociembaStickerIds() {
-    const facesCollected = { U: [], R: [], F: [], D: [], L: [], B: [] };
-
-    for (const sticker of stickerMeshes) {
-      const parent = sticker.parent;
-      if (!parent) continue;
-      const face = sticker.userData.face || inferFromParentPosition(parent.position);
-      // use parent's grid coords to compute u/v easily
-      const p = parent.position;
-      // compute u,v scalar depending on face (use parent's x,y,z)
-      let u = 0, v = 0;
-      switch (face) {
-        case 'U': u = p.x; v = -p.z; break;
-        case 'D': u = p.x; v = p.z; break;
-        case 'F': u = p.x; v = -p.y; break;
-        case 'B': u = -p.x; v = -p.y; break;
-        case 'R': u = p.z; v = -p.y; break;
-        case 'L': u = -p.z; v = -p.y; break;
-      }
-      facesCollected[face].push({ id: sticker.userData.stickerId, u, v });
-    }
-
-    const result = [];
-    for (const f of FACE_ORDER) {
-      const list = facesCollected[f] || [];
-      list.sort((A,B) => {
-        const dv = B.v - A.v;
-        if (Math.abs(dv) > 1e-6) return dv;
-        return A.u - B.u;
-      });
-      if (list.length !== 9) console.warn(`Face ${f} has ${list.length} stickers`);
-      list.forEach(x => result.push(x.id));
-    }
-    return result;
-  }
-
-  // initial computation of kociembaIDs (once)
-  let kociembaIDs = computeKociembaStickerIds();
-  if (!kociembaIDs || kociembaIDs.length !== 54) {
-    console.warn("kociembaIDs length unexpected:", kociembaIDs && kociembaIDs.length);
-  }
-
-  // permutation mapping 
-  const permutation = new Array(54).fill(-1);
-  for (let j = 0; j < ORIGINAL_ORDER.length && j < 54; j++) {
-    const stickerId = ORIGINAL_ORDER[j];
-    const i = kociembaIDs.indexOf(stickerId);
-    permutation[j] = (i >= 0 ? i : -1);
-  }
-
   // ---------- Rendering loop ----------
   function renderLoop() {
     requestAnimationFrame(renderLoop);
@@ -328,40 +268,30 @@ function initRubik3D(container) {
     }, 100);
   });
 
-  // ---------- Rotation animation helper and move handling ----------
+  // ---------- Move handling ----------
+  // `busy` is true while one move animates, `sequenceRunning` while a whole
+  // sequence runs. Other modules read them through the getters on `rubik`.
   let busy = false;
   let sequenceRunning = false;
   let DURATION = 400;
-  let rubik_keys_attached = true;
+  let keysEnabled = true;
+  const pi_div2 = Math.PI / 2;
+  const sequencePanel = document.getElementById('sequence-summary');
 
-  // Keydown handler for manual cube turns
+  // Keyboard: U R F D L B turn a face, Shift for the counter-clockwise move.
   window.addEventListener('keydown', async (e) => {
-    if (!rubik_keys_attached) return;
-    if (busy || sequenceRunning) return;
-
-    let notation = e.key.toUpperCase();
-    if (!notation) return;
-
-    const validKeys = ["F", "B", "D", "R", "L", "U"];
-    if (!validKeys.includes(notation)) return;
-
-    if (e.shiftKey) notation += "'";
-
-    await sequence(notation);
+    if (!keysEnabled || busy || sequenceRunning) return;
+    if (window.canStartAction && !window.canStartAction()) return;
+    if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA")) return;
+    const face = (e.key || "").toUpperCase();
+    if (!RubikMoves.FACES.includes(face)) return;
+    await sequence(face + (e.shiftKey ? "'" : ""));
   });
 
-
   function turnKeys(enable) {
-    if (enable) {
-      rubik_keys_attached = true;
-      console.log("[rubik] manual keys ENABLED");
-    } else {
-      rubik_keys_attached = false;
-      console.log("[rubik] manual keys DISABLED");
-    }
+    keysEnabled = !!enable;
   }
 
-  // animation routine: returns a Promise that resolves after animation finishes
   function animateRotation(group, axis, start, target, duration) {
     return new Promise(resolve => {
       const t0 = performance.now();
@@ -378,205 +308,178 @@ function initRubik3D(container) {
     });
   }
 
-  const pi_div2 = Math.PI / 2;
-
-  async function move(notation) {
-    if (busy) return;
-    busy = true;
-    console.log("rotating:", notation);
-
-    // ensure backend call is a Promise; wait for backend before animating for lock-step
-    let backendPromise = Promise.resolve();
-    try {
-      backendPromise = window.pywebview.api.send_sequence(notation);
-    } catch (e) {
-      console.warn("pywebview API send_sequence error:", e);
-      backendPromise = Promise.resolve();
-    }
-
-    const moveSpec = MOVES_MAP[notation];
-    if (!moveSpec) {
-      busy = false;
-      return;
-    }
-    const {
-      axis,
-      index,
-      dir
-    } = moveSpec;
-
+  // Put the cubies of a layer in a temporary group, rotate it (animated or
+  // not) and put them back with their positions snapped to the grid.
+  async function rotateLayer(notation, animated) {
+    const { axis, index, dir } = MOVES_MAP[notation];
     const group = new THREE.Group();
     scene.add(group);
-
     cubelets.forEach(c => {
       if (Math.round(c.position[axis] / STEP) === index) group.attach(c);
     });
     const start = group.rotation[axis];
     const target = start + (dir === 2 ? Math.PI : dir * pi_div2);
+    if (animated) await animateRotation(group, axis, start, target, DURATION);
+    else group.rotation[axis] = target;
 
-    // Wait for backend confirmation (lock-step)
-    try {
-      await backendPromise;
-    } catch (e) {
-      console.warn("Backend rejected or errored move; continuing animation locally:", e);
-    }
-
-    // perform animation (global render loop will render frames)
-    await animateRotation(group, axis, start, target, DURATION);
-
-    // finalize: detach children and normalize transforms
-    const children = [...group.children];
-    children.forEach(ch => {
+    [...group.children].forEach(ch => {
       ch.updateMatrixWorld(true);
       scene.attach(ch);
-
       ch.position.x = Math.round(ch.position.x / STEP) * STEP;
       ch.position.y = Math.round(ch.position.y / STEP) * STEP;
       ch.position.z = Math.round(ch.position.z / STEP) * STEP;
-
-      ch.rotation.x = Math.round(ch.rotation.x / (pi_div2)) * (pi_div2);
-      ch.rotation.y = Math.round(ch.rotation.y / (pi_div2)) * (pi_div2);
-      ch.rotation.z = Math.round(ch.rotation.z / (pi_div2)) * (pi_div2);
-
+      ch.rotation.x = Math.round(ch.rotation.x / pi_div2) * pi_div2;
+      ch.rotation.y = Math.round(ch.rotation.y / pi_div2) * pi_div2;
+      ch.rotation.z = Math.round(ch.rotation.z / pi_div2) * pi_div2;
       ch.updateMatrixWorld(true);
     });
-
     scene.remove(group);
-    busy = false;
   }
-  const sequencePanel = document.getElementById('sequence-summary');
-  
-  // Half replacement of U movement.
-  // U: replaceOfU + D + replaceOfU
-  // U': replaceOfU + D' + replaceOfU
-  // U2: replaceOfU + D2 + replaceOfU
-  const replaceOfU = ["L","R","B2","F2","L'","R'"];
 
-  async function sequence(sequenceStr) {
-    if (sequenceRunning) return;
-    sequenceRunning = true;
-    if (busy) {
-      sequenceRunning = false;
-      return;
+  // One move on the robot and on screen at the same time. The backend only
+  // updates its cube state when the robot confirms; if it refuses or fails,
+  // the animation is undone so the screen keeps showing the real cube.
+  async function move(notation) {
+    let backend = Promise.resolve({ ok: true, simulated: true });
+    if (window.pywebview && window.pywebview.api) {
+      backend = window.pywebview.api.send_sequence(notation)
+        .catch(e => ({ ok: false, error: String(e) }));
     }
+    const [res] = await Promise.all([backend, rotateLayer(notation, true)]);
+    if (!res || !res.ok) {
+      await rotateLayer(RubikMoves.invertMove(notation), false);
+      throw new Error((res && res.error) || "The robot did not confirm the move");
+    }
+    return res;
+  }
 
-    console.log("sequence:", sequenceStr);
-    sequencePanel.textContent = sequenceStr || '—';
+  // Run a sequence move by move. Returns true when every move was done.
+  // On an error it stops, shows it in the sequence bar and returns false
+  // (it never throws, so callers can simply check the result).
+  async function sequence(sequenceStr) {
+    if (busy || sequenceRunning) return false;
+    let moves;
+    try {
+      moves = RubikMoves.parse(sequenceStr);
+    } catch (e) {
+      sequencePanel.textContent = e.message;
+      return false;
+    }
+    if (!window.UsageU) moves = RubikMoves.expandU(moves);
+    sequencePanel.textContent = (sequenceStr || "").trim() || '—';
+    if (!moves.length) return true;
 
-    const moves = sequenceStr.trim().split(/\s+/).filter(Boolean);
-
-    if(!window.UsageU){
-      for (let mv of moves) {
-        if (mv[0] == 'U') {
-          for (let s of replaceOfU) await move(s);
-          await move("D" + (mv.length > 1 ? mv[1] : ""));
-          for (let s of replaceOfU) await move(s);
-        } else {
+    sequenceRunning = true;
+    try {
+      for (const mv of moves) {
+        busy = true;
+        try {
           await move(mv);
+        } finally {
+          busy = false;
         }
       }
-    }else{
-      for (let mv of moves) {await move(mv);}
+      return true;
+    } catch (e) {
+      console.error("sequence stopped:", e);
+      sequencePanel.textContent = "Stopped: " + e.message;
+      return false;
+    } finally {
+      busy = false;
+      sequenceRunning = false;
     }
-
-    sequenceRunning = false;
   }
 
-  async function drawCube(sequenceStr) {
-    // instant (non-animated) application of moves to show a static resulting state
-    sequencePanel.textContent = sequenceStr || '—';
-    const moves = sequenceStr.trim().split(/\s+/);
-    for (const notation of moves) {
-      const moveSpec = MOVES_MAP[notation];
-      if (!moveSpec) continue;
-      const {
-        axis,
-        index,
-        dir
-      } = moveSpec;
-      const group = new THREE.Group();
-      scene.add(group);
-
-      cubelets.forEach(c => {
-        if (Math.round(c.position[axis] / STEP) === index) group.attach(c);
-      });
-      const angle = dir === 2 ? Math.PI : dir * pi_div2;
-      group.rotation[axis] += angle;
-
-      const children = [...group.children];
-      children.forEach(ch => {
-        ch.updateMatrixWorld(true);
-        scene.attach(ch);
-        ch.position.x = Math.round(ch.position.x / STEP) * STEP;
-        ch.position.y = Math.round(ch.position.y / STEP) * STEP;
-        ch.position.z = Math.round(ch.position.z / STEP) * STEP;
-
-        ch.rotation.x = Math.round(ch.rotation.x / (pi_div2)) * pi_div2;
-        ch.rotation.y = Math.round(ch.rotation.y / (pi_div2)) * pi_div2;
-        ch.rotation.z = Math.round(ch.rotation.z / (pi_div2)) * pi_div2;
-        ch.updateMatrixWorld(true);
-      });
-
-      scene.remove(group);
+  // Show the state reached from the solved cube by `sequenceStr`, without
+  // animation and without moving the robot (used after a scan).
+  function drawCube(sequenceStr) {
+    let moves;
+    try {
+      moves = RubikMoves.parse(sequenceStr);
+    } catch (e) {
+      console.warn("drawCube:", e.message);
+      return false;
     }
+    resetVisual();
+    for (const notation of moves) rotateLayer(notation, false);
     renderer.render(scene, camera);
+    return true;
   }
 
   function invert(seq) {
-    const moves = seq.trim().split(/\s+/).reverse();
-    return moves.map(move => {
-      if (move.endsWith("2")) return move;
-      else if (move.endsWith("'")) return move.slice(0, -1);
-      else return move + "'";
-    }).join(' ');
+    return RubikMoves.invert(seq).join(" ");
   }
 
+  // Moves typed by the user in the settings panel.
   async function customMoves(movesStr) {
-    if (!movesStr || typeof movesStr !== 'string') {
-      console.warn("customMoves: invalid input");
-      return;
+    try {
+      RubikMoves.parse(movesStr);
+    } catch (e) {
+      sequencePanel.textContent = e.message;
+      return false;
     }
-    const customSeq = movesStr.trim().split(/\s+/)
-
-    if (customSeq.length == 0){
-      sequencePanel.textContent = '—';
-      return;
-    }
-
-    for(let s of customSeq){
-      if (!MOVES_MAP[s]){
-        sequencePanel.textContent = "invalid notation: "+ s +" (Valid: U D L R F B with optional ' or 2)";
-        console.warn("customMoves: invalid notation:", s);
-        return;
-      }
-    }
-
-    await sequence(movesStr);
+    return sequence(movesStr);
   }
 
-  async function resetCube() {
-    busy = true;
-    sequenceRunning = false;
-    try {
-      await window.pywebview.api.reset_cube_state();
-    } catch (e) {
-      // ignore if API not available
-    }
-
-    // reset visual cube to initial transforms
+  function resetVisual() {
     cubelets.forEach(c => {
       c.position.copy(c.userData.initialPosition);
       c.rotation.copy(c.userData.initialRotation);
       c.updateMatrixWorld(true);
     });
+  }
 
+  // Tell the program the physical cube is solved again (nothing moves).
+  async function resetCube() {
+    if (busy || sequenceRunning) return false;
+    try {
+      if (window.pywebview && window.pywebview.api) await window.pywebview.api.reset_cube_state();
+    } catch (e) {
+      console.warn("reset_cube_state:", e);
+    }
+    resetVisual();
+    sequencePanel.textContent = '—';
     turnKeys(true);
-    busy = false;
+    return true;
+  }
+
+  // Colours shown on screen as a 54-letter string in the backend's order
+  // (faces U R F D L B, each read row by row as in Kociemba's layout). Used
+  // by the tests to check that the 3D view shows the same cube as the backend.
+  const MATERIAL_LETTER = new Map(Object.entries(BASE_MATERIALS).map(([k, m]) => [m, k]));
+  const FACE_INDEX = {
+    U: (x, y, z) => (z + 1) * 3 + (x + 1),
+    R: (x, y, z) => (1 - y) * 3 + (1 - z),
+    F: (x, y, z) => (1 - y) * 3 + (x + 1),
+    D: (x, y, z) => (1 - z) * 3 + (x + 1),
+    L: (x, y, z) => (1 - y) * 3 + (z + 1),
+    B: (x, y, z) => (1 - y) * 3 + (1 - x),
+  };
+  function colorString() {
+    const out = { U: [], R: [], F: [], D: [], L: [], B: [] };
+    const normal = new THREE.Vector3();
+    const quat = new THREE.Quaternion();
+    scene.updateMatrixWorld(true);
+    cubelets.forEach(c => {
+      const x = Math.round(c.position.x / STEP);
+      const y = Math.round(c.position.y / STEP);
+      const z = Math.round(c.position.z / STEP);
+      c.children.forEach(sticker => {
+        sticker.getWorldQuaternion(quat);
+        normal.set(0, 0, 1).applyQuaternion(quat);
+        const ax = [Math.abs(normal.x), Math.abs(normal.y), Math.abs(normal.z)];
+        const axis = ax.indexOf(Math.max(...ax));
+        const face = [["L", "R"], ["D", "U"], ["B", "F"]][axis][[normal.x, normal.y, normal.z][axis] > 0 ? 1 : 0];
+        out[face][FACE_INDEX[face](x, y, z)] = MATERIAL_LETTER.get(sticker.material) || "?";
+      });
+    });
+    return ["U", "R", "F", "D", "L", "B"].map(f => out[f].join("")).join("");
   }
 
   const rubik = {
-    busy,
-    sequenceRunning,
+    get busy() { return busy; },
+    get sequenceRunning() { return sequenceRunning; },
+    get idle() { return !busy && !sequenceRunning; },
 
     setMoveDuration: (ms) => {
       DURATION = Math.max(10, Number(ms) || DURATION);
@@ -590,6 +493,7 @@ function initRubik3D(container) {
 
     invert,
     turnKeys,
+    colorString,
   };
 
   return rubik;

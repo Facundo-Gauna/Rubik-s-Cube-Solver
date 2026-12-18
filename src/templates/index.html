@@ -5,7 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Rubik's Cube Solver</title>
   <link rel="stylesheet" href="styles.css">
-  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.6.0/css/all.min.css">
+  <link rel="stylesheet" href="vendor/fontawesome/css/fontawesome.min.css">
+  <link rel="stylesheet" href="vendor/fontawesome/css/solid.min.css">
 </head>
 <body>
   <header class="topbar">
@@ -13,7 +14,7 @@
     <div class="status-container">
       <div class="status">
         <span id="status-calibrated-dot" class="status-dot"></span>
-        <p id="status-calibrated-text">Cube Not Calibrated</p>
+        <p id="status-calibrated-text">Colors not calibrated</p>
       </div>
       <div class="status">
         <span id="status-arduino-dot" class="status-dot"></span>
@@ -73,12 +74,32 @@
   </footer>
 
   <!-- Scripts -->
-  <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/build/three.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+  <!-- Libraries are stored in vendor/ so the app works offline (licences in THIRD_PARTY_NOTICES.md) -->
+  <script src="vendor/three/three.min.js"></script>
+  <script src="vendor/three/OrbitControls.js"></script>
+  <script src="js/app-state.js"></script>
+  <script src="js/moves.js"></script>
   <script src="js/cube3d.js"></script>
   <script>
     const container = document.getElementById('cuboContainer');
-    const rubik = initRubik3D(container);
+    let rubik = null;
+    try {
+      rubik = initRubik3D(container);
+    } catch (e) {
+      // three.js throws when WebGL cannot start (missing or old graphics driver,
+      // or hardware acceleration turned off). Say so instead of a blank panel.
+      console.error("3D view could not start: " + e);
+      const msg = document.createElement('div');
+      msg.id = 'webgl-error';
+      msg.setAttribute('role', 'alert');
+      msg.style.cssText = 'padding:24px;color:#f85149;font-size:16px;line-height:1.5';
+      msg.textContent = 'The 3D view could not start because WebGL is not available. '
+        + 'Update the graphics driver or turn on hardware acceleration, then restart the app. '
+        + 'Until then only Settings can be used.';
+      container.appendChild(msg);
+      document.querySelectorAll('.action-btn').forEach(b => { if (b.id !== 'settings-btn') b.disabled = true; });
+    }
+    window.rubik = rubik;
     document.body.classList.add('dark-mode');
   </script>
   <script src="js/settings.js" defer></script>
