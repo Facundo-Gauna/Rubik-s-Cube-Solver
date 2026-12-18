@@ -1,858 +1,718 @@
-"""api.py — pywebview JS API + integrated MJPEG preview server
-================================================================
+"""api.py: the Python side of the user interface.
 
-This file implements the Python <-> JavaScript API used by the pywebview GUI and
-hosts a small Flask-based MJPEG server for live preview. Documentation is
-embedded inline as comments (English) to explain design, threading model and
-common failure modes. Keep this module as a single point of integration for
-camera capture, streaming, color detection and motor control.
+pywebview exposes every public method of :class:`API` to JavaScript as
+``window.pywebview.api.<name>()``. Each method returns a plain ``dict`` with
+an ``ok`` key, so the page always gets an answer it can show instead of an
+exception. Everything that is not meant for the page is stored in attributes
+whose names start with ``_``: pywebview does not expose those (it walks every
+other attribute recursively, which used to publish the camera, motor and
+solver objects to the page).
 
-High-level responsibilities
-- Capture frames from a camera (OpenCV VideoCapture) in a background thread.
-- Encode frames to JPEG (TurboJPEG when available, fallback to cv2.imencode)
-  in a dedicated encoder thread to keep capture responsive.
-- Serve a lightweight MJPEG endpoint using Flask running on a background
-  Werkzeug server to allow remote or local preview (the frontend consumes it).
-- Expose a pywebview-friendly API (`API` class) with methods used by the
-  frontend: snapshot/save, color detection, calibration, motor commands, etc.
+What lives here
+- ``CameraController``: opens a camera with OpenCV, changes resolution, and
+  cycles to the next camera.
+- ``PreviewServer``: a small Flask app on 127.0.0.1 with ``/health``,
+  ``/stream`` (MJPEG for the live preview) and ``/snapshot``.
+- ``API``: the methods called by the page (photos, positions, colour
+  detection and calibration, solving, moves, settings).
 
-Threading model / shared state
-- Capture thread: reads frames from camera, pushes copies into a single-slot
-  encoder queue and updates `last_frame` for synchronous snapshot access.
-- Encoder thread: consumes the latest queued frame, resizes to streaming
-  resolution and encodes to JPEG bytes. Notifies waiting MJPEG generators via
-  a Condition. Uses TurboJPEG if available for speed.
-- Flask server: runs in its own background thread (Werkzeug `make_server`
-  wrapped in `_Server`), exposing `/stream`, `/snapshot`, and control routes.
-- API methods are intended to be called from the UI thread (pywebview) and are
-  responsible for light-weight coordination with the background threads.
+Threads
+- Capture thread: reads frames at the camera's own rate and keeps the newest
+  one in memory.
+- Encoder thread: turns the newest frame into a small JPEG for the preview at
+  the preview rate (a few frames per second), so the preview does not slow
+  down capture.
+- Flask thread: serves the preview.
+- Motor thread: the first connection to the robot runs in the background so
+  the window opens at once.
+- pywebview calls each API method in its own thread; robot commands are
+  serialised by a lock and a second sequence is refused while one runs.
 
-Important safety notes
-- Camera and Flask lifetime are managed by `API.shutdown()`; ensure this is
-  called on application exit to avoid dangling threads and opened devices.
-- MJPEG client limits are enforced (`_max_stream_clients`) to avoid using too
-  much CPU/network when multiple viewers connect.
-------------------------------------------------------------------
+The cube state kept by ``CubeSolver`` is only changed after the robot has
+confirmed a move (or at once in simulated mode), so it always matches the
+physical cube as far as the program knows.
 
 Copyright (c) 2025 Facundo Gauna & Ulises Carnevale. MIT License.
 """
 
-import queue
-import time
-import json
+from __future__ import annotations
+
 import base64
+import logging
+import queue
 import threading
-from typing import Optional, Dict, Any
+import time
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import cv2
-import logging
+import numpy as np
+
+import cube_model
+from config import (
+    CALIBRATIONS_PATH, CAMERA_FPS, CAMERA_RESOLUTION, IMG1_PATH, IMG2_PATH,
+    MAX_MOVE_DURATION_MS, MIN_MOVE_DURATION_MS, MJPEG_FPS, MJPEG_HOST,
+    MJPEG_JPEG_QUALITY, MJPEG_PORT, PICTURES_DIR, POLYGON_POSITIONS_PATH_1,
+    POLYGON_POSITIONS_PATH_2, POSITIONS_DIR, SUPPORTED_RESOLUTIONS,
+)
+from control import MotorController, MotorError
+from cube_solver import CubeSolver
+from detector import ColorDetector, DetectionError
+from positions import (
+    load_positions, positions_for_image, save_positions, scale_positions,
+    validate_positions,
+)
 
 logger = logging.getLogger(__name__)
-logger.addHandler(logging.NullHandler())
 
-from flask_cors import CORS
-import numpy as np
-import webview
-
-# Optional fast JPEG encoder. We attempt to import TurboJPEG but gracefully
-# fall back to cv2.imencode when TurboJPEG is not available in the environment.
-try:
+try:  # optional, faster JPEG encoding
     from turbojpeg import TurboJPEG
     _TURBOJPEG = TurboJPEG()
-    logger.info("[API] TurboJPEG available, will use for encoding.")
-except Exception as e:
+except Exception:  # pragma: no cover - depends on the system library
     _TURBOJPEG = None
-    logger.warning("[API] TurboJPEG not available, falling back to cv2.imencode. : %s", e)
 
-from flask import Flask, Response, request, jsonify, make_response
-from werkzeug.serving import make_server
-
-from config import (
-    CALIBRATIONS_PATH, CAMERA_RESOLUTION, IMG1_PATH, IMG2_PATH, OK_TIMEOUT,
-    PICTURES_DIR, POLYGON_POSITIONS_PATH_1, POLYGON_POSITIONS_PATH_2, POSITIONS_DIR,
-    MJPEG_HOST, MJPEG_PORT, MJPEG_FPS, MJPEG_JPEG_QUALITY
-)
-from detector import ColorDetector
-from cube_solver import CubeSolver
-from control import MotorController
+POSITION_PATHS = (POLYGON_POSITIONS_PATH_1, POLYGON_POSITIONS_PATH_2)
+IMAGE_PATHS = (IMG1_PATH, IMG2_PATH)
+MAX_CAMERA_INDEX = 6
+MAX_SCRAMBLE_MOVES = 100
 
 
-# ---------- CameraController ----------
-# Very small wrapper around OpenCV VideoCapture with simple auto-detection,
-# basic configuration and safe release semantics. The API expects a single
-# CameraController instance and will not open multiple cameras concurrently.
+def _err(message: str, **extra: Any) -> Dict[str, Any]:
+    out: Dict[str, Any] = {"ok": False, "error": message}
+    out.update(extra)
+    return out
+
+
+def encode_jpeg(frame: np.ndarray, quality: int) -> Optional[bytes]:
+    quality = int(max(10, min(95, quality)))
+    if _TURBOJPEG is not None:
+        try:
+            return _TURBOJPEG.encode(frame, quality=quality)
+        except Exception:  # pragma: no cover - fall back to OpenCV
+            pass
+    ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+    return buf.tobytes() if ok else None
+
+
+# ---------------------------------------------------------------------------
+# Camera
+# ---------------------------------------------------------------------------
+
 class CameraController:
-    def __init__(self):
-        self.cap = None
-        self.current_camera_index = -1
-        self.is_initialized = False
+    """Thin wrapper around ``cv2.VideoCapture``.
 
-    def initialize(self) -> bool:
-        """Try to open a camera index. The loop attempts several common indices
-        then falls back to index 0. Returns True on success.
-        """
-        for i in range(6):
-            if i == self.current_camera_index:
-                continue
-            try:
-                cap = cv2.VideoCapture(i)
-                if cap.isOpened():
-                    self.current_camera_index = i
-                    if self.cap is not None:
-                        try:
-                            self.cap.release()
-                        except Exception:
-                            pass
-                    self.cap = cap
-                    self._configure_camera()
-                    self.is_initialized = True
-                    return True
-            except Exception:
-                pass
-        # fallback index 0
-        try:
-            cap = cv2.VideoCapture(0)
-            if cap.isOpened():
-                self.cap = cap
-                self.current_camera_index = 0
-                self._configure_camera()
-                self.is_initialized = True
-                return True
-        except Exception:
-            pass
-        return False
-
-    def _configure_camera(self):
-        """Apply preferred camera settings (resolution/fps). Settings may be
-        ignored by some camera drivers. No error is raised on failure.
-        """
-        if self.cap:
-            try:
-                self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_RESOLUTION[0])
-                self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_RESOLUTION[1])
-                self.cap.set(cv2.CAP_PROP_FPS, 30)
-                logger.info(f"[CameraController] Camera configured to {self.cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0}x{self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0}")
-            except Exception:
-                pass
-
-    def capture_frame(self):
-        """Read a single frame from the capture device. Returns BGR numpy array
-        on success or None on failure / no frame.
-        """
-        if not self.is_initialized or not self.cap.isOpened():
-            return None
-        try:
-            ret, frame = self.cap.read()
-            if ret:
-                return frame
-            return None
-        except Exception:
-            return None
-
-    def switch_camera(self) -> bool:
-        """Release current capture and re-run initialization (useful to cycle
-        cameras). Returns True if a camera becomes available.
-        """
-        try:
-            if self.cap:
-                self.cap.release()
-            self.is_initialized = False
-            return self.initialize()
-        except Exception:
-            return False
-
-    def release(self):
-        """Safely close camera resources.
-        """
-        try:
-            if self.cap and self.cap.isOpened():
-                self.cap.release()
-        except Exception:
-            pass
-        self.is_initialized = False
-
-
-# ---------- Flask server wrapper ----------
-class _Server(threading.Thread):
-    """Run Werkzeug/Flask in a background daemon thread using `make_server`.
-
-    This wrapper keeps the Flask server lifecycle separate from pywebview so
-    we can stop it gracefully on shutdown.
+    ``opener`` builds a capture object from an index; tests pass a fake.
+    All methods are safe to call from several threads.
     """
 
-    def __init__(self, app, host, port):
-        super().__init__(daemon=True)
+    def __init__(self,
+                 resolution: Tuple[int, int] = CAMERA_RESOLUTION,
+                 fps: int = CAMERA_FPS,
+                 opener: Callable[[int], Any] = cv2.VideoCapture,
+                 max_index: int = MAX_CAMERA_INDEX):
+        self._opener = opener
+        self._max_index = max_index
+        self._lock = threading.RLock()
+        self.cap = None
+        self.index = -1
+        self.requested_resolution = tuple(resolution)
+        self.fps = fps
+
+    @property
+    def is_open(self) -> bool:
+        with self._lock:
+            return self.cap is not None and bool(self.cap.isOpened())
+
+    def _configure(self, cap) -> None:
+        w, h = self.requested_resolution
+        for prop, value in ((cv2.CAP_PROP_FRAME_WIDTH, w), (cv2.CAP_PROP_FRAME_HEIGHT, h),
+                            (cv2.CAP_PROP_FPS, self.fps), (cv2.CAP_PROP_BUFFERSIZE, 1)):
+            try:
+                cap.set(prop, value)
+            except Exception:  # some drivers refuse some properties
+                pass
+
+    def resolution(self) -> Tuple[int, int]:
+        """Resolution the camera actually delivers (may differ from the request)."""
+        with self._lock:
+            if self.cap is None:
+                return tuple(self.requested_resolution)
+            try:
+                w = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+                h = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+            except Exception:
+                w = h = 0
+            if w <= 0 or h <= 0:
+                return tuple(self.requested_resolution)
+            return w, h
+
+    def open_next(self) -> bool:
+        """Open the first working camera after the current one (wrapping round)."""
+        with self._lock:
+            start = self.index + 1
+            order = [(start + k) % self._max_index for k in range(self._max_index)]
+            for i in order:
+                if i == self.index and self.is_open:
+                    continue
+                try:
+                    cap = self._opener(i)
+                except Exception:
+                    continue
+                if cap is None or not cap.isOpened():
+                    try:
+                        cap.release()
+                    except Exception:
+                        pass
+                    continue
+                self.release()
+                self._configure(cap)
+                self.cap = cap
+                self.index = i
+                w, h = self.resolution()
+                logger.info("Camera %d opened at %dx%d", i, w, h)
+                return True
+            return self.is_open
+
+    initialize = open_next
+
+    def read(self) -> Optional[np.ndarray]:
+        with self._lock:
+            cap = self.cap
+        if cap is None:
+            return None
+        try:
+            ok, frame = cap.read()
+        except Exception:
+            return None
+        return frame if ok else None
+
+    def set_resolution(self, w: int, h: int) -> Tuple[int, int]:
+        with self._lock:
+            self.requested_resolution = (int(w), int(h))
+            if self.cap is not None:
+                self._configure(self.cap)
+            return self.resolution()
+
+    def release(self) -> None:
+        with self._lock:
+            if self.cap is not None:
+                try:
+                    self.cap.release()
+                except Exception:
+                    pass
+            self.cap = None
+
+
+# ---------------------------------------------------------------------------
+# Preview server
+# ---------------------------------------------------------------------------
+
+class PreviewServer(threading.Thread):
+    """Runs the Flask preview app with Werkzeug in a daemon thread."""
+
+    def __init__(self, app, host: str, port: int):
+        super().__init__(daemon=True, name="preview-server")
         self._app = app
         self._host = host
         self._port = port
         self._server = None
+        self.error: Optional[str] = None
 
-    def run(self):
+    def run(self) -> None:
+        from werkzeug.serving import make_server
         try:
             self._server = make_server(self._host, self._port, self._app, threaded=True)
             self._server.serve_forever()
-        except Exception as e:
-            logger.exception("[MJPEG] Flask server stopped with error: %s", e)
+        except Exception as e:  # e.g. the port is already in use
+            self.error = str(e)
+            logger.error("Preview server stopped: %s", e)
 
-    def shutdown(self):
-        try:
-            if self._server:
-                self._server.shutdown()
-        except Exception:
-            pass
-
-
-# ---------- API class (pywebview JS API + Flask endpoints) ----------
-class API:
-    """Main JS API object exposed to the frontend via pywebview
-
-    Responsibilities:
-    - manage camera capture, encoder and MJPEG server
-    - expose methods used by frontend: snapshots, save/load positions, color detection
-    - forward motor control commands to the MotorController
-    """
-
-    def __init__(self):
-        # core components: camera, solver, motor controller and detector
-        self.camera = CameraController()
-        self.cube_solver = CubeSolver()
-        self.motor_controller = MotorController()
-        self.move_duration_ms = 400  # default (frontend default)
-
-        self.detector = ColorDetector(calib_path=CALIBRATIONS_PATH)
-
-        # threading / shared state
-        self.running = True
-        self.lock = threading.Lock()
-        self.last_frame = None     # latest captured BGR image (copy)
-        self.last_saved_frames = [None,None]  # frames saved via UI (img1/img2)
-        self.last_b64 = None       # cached base64 JPEG if used by UI
-        self._last_b64_update_ts = 0.0
-
-        # capture loop thread (created but not started yet)
-        self._capture_thread = threading.Thread(target=self._capture_loop, daemon=True)
-
-        # try to connect to motors (non-fatal — may run in simulation mode)
-        try:
-            self.motor_controller.connect()
-        except Exception:
-            pass
-
-        # ensure directories exist for saving snapshots / positions
-        PICTURES_DIR.mkdir(parents=True, exist_ok=True)
-        POSITIONS_DIR.mkdir(parents=True, exist_ok=True)
-
-        # initialize camera (non-fatal)
-        try:
-            self.camera.initialize()
-            self.camera._configure_camera()
-        except Exception:
-            pass
-        
-        # streaming/encoding state
-        self._stream_lock = threading.Lock()
-        self._stream_cond = threading.Condition(self._stream_lock)
-        self._last_jpeg = None            # latest encoded JPEG bytes
-        self._last_jpeg_ts = 0.0
-        self._encoder_queue = queue.Queue(maxsize=1)  # single-slot: keep latest only
-        # stream defaults; frontend can change via /set_stream_params
-        self._stream_resolution = (640, 360)
-        self._stream_fps = MJPEG_FPS
-        self._stream_interval = max(0.01, 1.0 / max(1, self._stream_fps))
-        self._stream_quality = MJPEG_JPEG_QUALITY
-        
-        # streaming client counters to avoid over-subscription
-        self._stream_clients = 0
-        self._stream_clients_lock = threading.Lock()
-        self._max_stream_clients = 1
-
-
-        # encoder thread (encode frames to JPEG asynchronously)
-        self._encoder_thread = threading.Thread(target=self._encoder_loop, daemon=True)
-        self._encoder_thread.start()
-
-        # start background capture loop (reads frames and pushes to encoder)
-        self._capture_thread.start()
-
-        # detection bookkeeping
-        self.captured_images_count = 0
-        self._detection_result = None
-        self._detection_lock = threading.Lock()
-        self._detection_thread = None
-
-        # start MJPEG server (Flask) on a background thread
-        self._flask_app = self._create_flask_app()
-        self._flask_thread = _Server(self._flask_app, MJPEG_HOST, MJPEG_PORT)
-        try:
-            self._flask_thread.start()
-            logger.info(f"[MJPEG] server started at http://{MJPEG_HOST}:{MJPEG_PORT}/stream")
-        except Exception as e:
-            logger.exception("[MJPEG] failed to start server: %s", e)
-
-    # ----- Capture & encoder loops -----
-    
-    def _capture_loop(self):
-        """Capture frames from the camera and feed the encoder queue.
-
-        Responsibilities:
-        - keep a thread-safe copy of the latest captured frame in `self.last_frame`
-        - push a (single) frame copy to the encoder queue — drop previous if
-          encoder lags to always encode the most recent frame
-        - sleep a small amount to avoid busy-looping
-        """
-        while self.running:
+    def shutdown(self) -> None:
+        if self._server is not None:
             try:
-                frame = self.camera.capture_frame()  # BGR numpy
-                if frame is None:
-                    time.sleep(0.01)
-                    continue
-                with self.lock:
-                    # keep latest frame reference (copy to break camera buffer sharing)
-                    try:
-                        self.last_frame = frame.copy()
-                    except Exception:
-                        self.last_frame = frame
+                self._server.shutdown()
+            except Exception:
+                pass
 
-                # push to encoder queue (single-slot queue): non-blocking
+
+# ---------------------------------------------------------------------------
+# API exposed to the page
+# ---------------------------------------------------------------------------
+
+class API:
+    """Methods called from JavaScript. See the module docstring."""
+
+    def __init__(self,
+                 camera: Optional[CameraController] = None,
+                 motor_controller: Optional[MotorController] = None,
+                 detector: Optional[ColorDetector] = None,
+                 start_background: bool = True,
+                 connect_motors: bool = True,
+                 window_closer: Optional[Callable[[], None]] = None):
+        self._camera = camera if camera is not None else CameraController()
+        self._motors = motor_controller if motor_controller is not None else MotorController()
+        self._detector = detector if detector is not None else ColorDetector(calib_path=CALIBRATIONS_PATH)
+        self._solver = CubeSolver()
+        self._window_closer = window_closer
+
+        self._running = True
+        self._frame_lock = threading.Lock()
+        self._last_frame: Optional[np.ndarray] = None
+        self._photos: List[Optional[np.ndarray]] = [None, None]
+
+        self._motion_lock = threading.Lock()  # one robot command at a time
+        self._connecting = False
+
+        # preview / encoder state
+        self._stream_cond = threading.Condition()
+        self._last_jpeg: Optional[bytes] = None
+        self._last_jpeg_seq = 0
+        self._encoder_queue: "queue.Queue[np.ndarray]" = queue.Queue(maxsize=1)
+        self._stream_size = (640, 360)
+        self._stream_fps = MJPEG_FPS
+        self._stream_quality = MJPEG_JPEG_QUALITY
+        self._stream_clients = 0
+        self._max_stream_clients = 2
+        self._last_enqueue = 0.0
+
+        self._threads: List[threading.Thread] = []
+        self._server: Optional[PreviewServer] = None
+
+        for d in (PICTURES_DIR, POSITIONS_DIR):
+            try:
+                d.mkdir(parents=True, exist_ok=True)
+            except OSError as e:  # pragma: no cover - read-only install
+                logger.warning("Cannot create %s: %s", d, e)
+
+        if connect_motors:
+            self._start_thread(self._connect_motors_background, "motor-connect")
+        if start_background:
+            try:
+                self._camera.open_next()
+            except Exception as e:  # pragma: no cover - driver problems
+                logger.warning("No camera: %s", e)
+            self._start_thread(self._capture_loop, "capture")
+            self._start_thread(self._encoder_loop, "encoder")
+            self._server = PreviewServer(self._create_flask_app(), MJPEG_HOST, MJPEG_PORT)
+            self._server.start()
+            logger.info("Preview at http://%s:%d/stream", MJPEG_HOST, MJPEG_PORT)
+
+    # ----- helpers ---------------------------------------------------------
+    def _start_thread(self, target: Callable[[], None], name: str) -> None:
+        t = threading.Thread(target=target, name=name, daemon=True)
+        self._threads.append(t)
+        t.start()
+
+    def _connect_motors_background(self) -> None:
+        self._connecting = True
+        try:
+            with self._motion_lock:
+                self._motors.connect()
+        except Exception as e:  # pragma: no cover - unexpected driver error
+            logger.warning("Robot connection failed: %s", e)
+        finally:
+            self._connecting = False
+
+    def _set_frame(self, frame: np.ndarray) -> None:
+        with self._frame_lock:
+            self._last_frame = frame
+
+    def _get_frame(self) -> Optional[np.ndarray]:
+        with self._frame_lock:
+            return None if self._last_frame is None else self._last_frame.copy()
+
+    # ----- background loops --------------------------------------------------
+    def _capture_loop(self) -> None:
+        while self._running:
+            frame = self._camera.read()
+            if frame is None:
+                time.sleep(0.1)
+                continue
+            self._set_frame(frame)
+            now = time.monotonic()
+            if now - self._last_enqueue >= 1.0 / max(1, self._stream_fps):
+                self._last_enqueue = now
                 try:
-                    if self._encoder_queue.full():
-                        try:
-                            _ = self._encoder_queue.get_nowait()
-                        except Exception:
-                            pass
-                    # prefer to enqueue a copy so the encoder works with a stable image
-                    try:
-                        self._encoder_queue.put_nowait(frame.copy())
-                    except Exception:
-                        # fallback to enqueuing original (rare)
-                        self._encoder_queue.put_nowait(frame)
-                except Exception:
-                    # ignore failures; encoder will pick up newer frames later
+                    self._encoder_queue.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    self._encoder_queue.put_nowait(frame)
+                except queue.Full:  # pragma: no cover - single producer
                     pass
 
-                # throttle capture loop according to streaming interval
-                time.sleep(self._stream_interval)
-            except Exception as e:
-                logger.exception("[API._capture_loop] unexpected error: %s", e)
-                time.sleep(0.02)
+    def _encode_preview(self, frame: np.ndarray) -> Optional[bytes]:
+        tw, th = self._stream_size
+        h, w = frame.shape[:2]
+        # keep the camera's aspect ratio; the requested size is a maximum
+        scale = min(tw / w, th / h, 1.0)
+        if scale < 1.0:
+            frame = cv2.resize(frame, (max(1, int(w * scale)), max(1, int(h * scale))),
+                               interpolation=cv2.INTER_AREA)
+        return encode_jpeg(frame, self._stream_quality)
 
-    def _encoder_loop(self):
-        """Consume frames from encoder queue, resize and encode to JPEG.
-
-        Uses TurboJPEG if installed (faster). Updates `_last_jpeg` and notifies
-        the streaming condition variable so MJPEG clients can pick up new frames.
-        """
-        import cv2
-        while self.running:
+    def _encoder_loop(self) -> None:
+        while self._running:
             try:
-                # wait for a new frame for a short timeout
-                try:
-                    frame = self._encoder_queue.get(timeout=1.0 / max(1, self._stream_fps))
-                except queue.Empty:
-                    continue
+                frame = self._encoder_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            jpeg = self._encode_preview(frame)
+            if jpeg is None:
+                continue
+            with self._stream_cond:
+                self._last_jpeg = jpeg
+                self._last_jpeg_seq += 1
+                self._stream_cond.notify_all()
 
-                # resize to target stream resolution to reduce encoding work
-                target_w, target_h = self._stream_resolution
-                h, w = frame.shape[:2]
-                if (w, h) != (target_w, target_h):
-                    frame_small = cv2.resize(frame, (target_w, target_h), interpolation=cv2.INTER_AREA)
-                else:
-                    frame_small = frame
-
-                # encode to JPEG (TurboJPEG preference)
-                if _TURBOJPEG:
-                    # TurboJPEG.encode accepts quality parameter
-                    jpeg_bytes = _TURBOJPEG.encode(frame_small, quality=self._stream_quality)
-                else:
-                    ok, buf = cv2.imencode(".jpg", frame_small, [int(cv2.IMWRITE_JPEG_QUALITY), int(self._stream_quality)])
-                    if not ok:
-                        continue
-                    jpeg_bytes = buf.tobytes()
-
-                # publish encoded bytes to MJPEG generator(s)
-                with self._stream_cond:
-                    self._last_jpeg = jpeg_bytes
-                    self._last_jpeg_ts = time.time()
-                    # wake up any MJPEG generator waiting for a frame
-                    self._stream_cond.notify_all()
-
-            except Exception as e:
-                logger.exception("[API._encoder_loop] error: %s", e)
-                time.sleep(0.05)
-
-    def _mjpeg_generator(self):
-        """Alternative generator used internally in some code paths. Yields
-        multipart JPEG frames using the newest encoded frame. Throttles by
-        `self._stream_interval` and avoids busy-looping.
-        """
-        last_sent_ts = 0.0
-        while self.running:
-            try:
-                with self._stream_cond:
-                    self._stream_cond.wait(timeout=self._stream_interval)
-                    jpeg = self._last_jpeg
-                    jpeg_ts = self._last_jpeg_ts
-
-                if not jpeg:
-                    time.sleep(0.01)
-                    continue
-
-                if jpeg_ts <= last_sent_ts:
-                    time.sleep(self._stream_interval)
-                    continue
-
-                frame_length = len(jpeg)
-                payload = (b'--frame\r\n' +
-                           b'Content-Type: image/jpeg\r\n' +
-                           b'Content-Length: ' + f"{frame_length}".encode() + b'\r\n\r\n' +
-                           jpeg + b'\r\n')
-                yield payload
-
-                last_sent_ts = jpeg_ts
-                time.sleep(self._stream_interval)
-            except GeneratorExit:
-                break
-            except Exception as e:
-                logger.exception("[MJPEG generator] error: %s", e)
-                time.sleep(0.1)
-        
-    # ----- Flask app / endpoints -----
-
+    # ----- Flask app -------------------------------------------------------------
     def _create_flask_app(self):
-        """Create and return a Flask application configured with CORS and
-        several endpoints used by the frontend for preview and control.
+        from flask import Flask, Response, jsonify
 
-        Endpoints include:
-        - GET /health           -> basic liveness JSON
-        - GET /stream           -> multipart MJPEG stream
-        - POST /set_stream_params -> set width/height/fps/quality for encoder
-        - GET /snapshot         -> latest frame as JPEG
-        - GET /snapshot_png     -> latest frame as PNG (lossless)
-        """
         app = Flask(__name__)
-        
-        # allow CORS for local development. If deploying on a network, replace
-        # '*' with explicit origins for better security.
-        CORS(app, resources={r"/*": {"origins": "*"}})
-    
-        @app.after_request
-        def _add_cors_headers(response):
-            # defensive: ensure CORS headers exist on every response
-            response.headers['Access-Control-Allow-Origin'] = '*'
-            response.headers['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS'
-            response.headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization'
-            return response
-    
+
         @app.route("/health")
         def _health():
             return jsonify({"ok": True})
 
         @app.route("/stream")
-        def _mjpeg_stream():
-            """MJPEG endpoint. Limits concurrent clients and yields a generator
-            which streams the latest encoded JPEG frames as multipart responses.
-            """
-            # guard slot allocation
-            with self._stream_clients_lock:
+        def _stream():
+            with self._stream_cond:
                 if self._stream_clients >= self._max_stream_clients:
-                    return make_response(("Too many stream clients", 429))
+                    return Response("Too many preview clients", status=429)
                 self._stream_clients += 1
 
-            def client_gen():
-                boundary = b'--frame\r\n'
+            def frames():
+                last_seq = -1
                 try:
-                    while self.running:
-                        try:
-                            with self._stream_cond:
-                                got = self._stream_cond.wait(timeout=max(0.5, 1.0 / max(1, self._stream_fps)))
-                                jpeg = self._last_jpeg
-                            if not jpeg:
-                                time.sleep(0.01)
-                                continue
-                            frame_length = len(jpeg)
-                            yield (boundary +
-                                   b'Content-Type: image/jpeg\r\n' +
-                                   b'Content-Length: ' + f"{frame_length}".encode() + b'\r\n\r\n' +
-                                   jpeg + b'\r\n')
-                        except GeneratorExit:
-                            break
-                        except Exception as e:
-                            print("[MJPEG generator] error:", e)
-                            time.sleep(0.1)
+                    while self._running:
+                        with self._stream_cond:
+                            self._stream_cond.wait_for(
+                                lambda: not self._running or self._last_jpeg_seq != last_seq, timeout=1.0)
+                            jpeg, seq = self._last_jpeg, self._last_jpeg_seq
+                        if not jpeg or seq == last_seq:
+                            continue
+                        last_seq = seq
+                        yield (b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                               + str(len(jpeg)).encode() + b"\r\n\r\n" + jpeg + b"\r\n")
                 finally:
-                    # release client slot when generator exits
-                    try:
-                        with self._stream_clients_lock:
-                            self._stream_clients = max(0, self._stream_clients - 1)
-                    except Exception:
-                        pass
+                    with self._stream_cond:
+                        self._stream_clients = max(0, self._stream_clients - 1)
 
-            return Response(client_gen(), mimetype='multipart/x-mixed-replace; boundary=frame')
-
-
-        @app.route("/set_stream_params", methods=["POST"])
-        def _set_stream_params():
-            """Endpoint to update encoder/stream parameters from the frontend.
-
-            Accepts JSON with `width`, `height`, `fps`, `quality` and applies
-            bounds checks before committing them to the API instance state.
-            """
-            try:
-                data = request.get_json() or {}
-                w = int(data.get("width", self._stream_resolution[0]))
-                h = int(data.get("height", self._stream_resolution[1]))
-                fps = int(data.get("fps", self._stream_fps))
-                quality = int(data.get("quality", self._stream_quality))
-                # bounds checks
-                w = max(160, min(1920, w))
-                h = max(120, min(1080, h))
-                fps = max(1, min(30, fps))
-                quality = max(10, min(95, quality))
-
-                self._stream_resolution = (w, h)
-                self._stream_fps = fps
-                self._stream_interval = max(0.01, 1.0 / max(1, self._stream_fps))
-                self._stream_quality = quality
-                return jsonify({"ok": True, "width": w, "height": h, "fps": fps, "quality": quality})
-            except Exception as e:
-                return jsonify({"ok": False, "error": str(e)})
-
+            return Response(frames(), mimetype="multipart/x-mixed-replace; boundary=frame")
 
         @app.route("/snapshot")
         def _snapshot():
-            # Return the latest frame as JPEG bytes. Useful for quick download.
-            with self.lock:
-                lf = None if self.last_frame is None else self.last_frame.copy()
-            if lf is None:
-                return make_response(("No image", 503))
-            ok, buf = cv2.imencode(".jpg", lf, [int(cv2.IMWRITE_JPEG_QUALITY), MJPEG_JPEG_QUALITY])
-            if not ok:
-                return make_response(("Encode failed", 500))
-            return Response(buf.tobytes(), mimetype="image/jpeg")
-
-        @app.route("/snapshot_png")
-        def _snapshot_png():
-            # Return a lossless PNG (useful for calibration image saving).
-            with self.lock:
-                lf = None if self.last_frame is None else self.last_frame.copy()
-            if lf is None:
-                return make_response(("No image", 503))
-            ok, buf = cv2.imencode(".png", lf, [int(cv2.IMWRITE_PNG_COMPRESSION), 0])
-            if not ok:
-                return make_response(("Encode failed", 500))
-            return Response(buf.tobytes(), mimetype="image/png")
+            frame = self._get_frame()
+            if frame is None:
+                return Response("No image", status=503)
+            jpeg = encode_jpeg(frame, 90)
+            if jpeg is None:
+                return Response("Encode failed", status=500)
+            return Response(jpeg, mimetype="image/jpeg")
 
         return app
 
-    # ----- pywebview-facing functions (API surface) -----
+    # ===== methods called from the page ========================================
 
-    def save_frame(self, idx: Optional[int] = None, b64: Optional[str] = None) -> Dict[str, Any]:
-        """Save a snapshot to disk and return a data_url for UI preview.
+    # ----- status ------------------------------------------------------------------
+    def get_status(self) -> Dict[str, Any]:
+        """Everything the status bar and the settings panel show."""
+        w, h = self._camera.resolution()
+        return {
+            "ok": True,
+            "arduino": self._motors.status().to_dict(),
+            "connecting": self._connecting,
+            "camera": {"open": self._camera.is_open, "index": self._camera.index,
+                       "resolution": [w, h]},
+            "calibration": self._detector.status(),
+            "photos": [p is not None for p in self._photos],
+            "preview_error": self._server.error if self._server else None,
+        }
 
-        Parameters
-        - idx: optional index selecting image1/image2 slot; when None cycles
-          between slots.
-        - b64: optional base64-encoded image payload provided by frontend
-          (backwards-compatible path).
+    # ----- photos and positions -------------------------------------------------
+    def save_frame(self, idx: int = 0) -> Dict[str, Any]:
+        """Keep the current frame as photo ``idx`` (0 or 1) and return a preview."""
+        try:
+            idx = int(idx)
+        except (TypeError, ValueError):
+            return _err("idx must be 0 or 1")
+        if idx not in (0, 1):
+            return _err("idx must be 0 or 1")
+        frame = self._get_frame()
+        if frame is None:
+            return _err("No camera image available. Check the camera and try again.")
+        self._photos[idx] = frame
+        path = IMAGE_PATHS[idx]
+        saved = False
+        try:
+            saved = bool(cv2.imwrite(str(path), frame, [cv2.IMWRITE_PNG_COMPRESSION, 3]))
+        except Exception as e:  # pragma: no cover - disk problems
+            logger.warning("Could not write %s: %s", path, e)
+        jpeg = encode_jpeg(frame, 90)
+        data_url = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii") if jpeg else ""
+        h, w = frame.shape[:2]
+        return {"ok": True, "path": str(path), "saved_to_disk": saved,
+                "data_url": data_url, "resolution": [w, h]}
 
-        Returns a JSON-like dict: {ok: bool, path: str, data_url: str}
+    def load_points(self, idx: int, width: Optional[int] = None, height: Optional[int] = None) -> Dict[str, Any]:
+        """Positions of photo ``idx`` scaled to ``width x height``.
+
+        Without a size the positions are scaled to the photo taken in this
+        session, or to the camera resolution.
         """
         try:
-            # decide which target file to use (IMG1_PATH or IMG2_PATH)
-            if idx is None:
-                self.captured_images_count = (self.captured_images_count % 2) + 1
-                use_idx = 1 if self.captured_images_count == 1 else 2
-            else:
-                try:
-                    use_idx = 1 if int(idx) == 0 else 2
-                except Exception:
-                    use_idx = 1
-            target = IMG1_PATH if use_idx == 1 else IMG2_PATH
-
-            # If frontend provided a b64 payload, decode and save it
-            if b64:
-                if "," in b64:
-                    _, payload = b64.split(",", 1)
-                else:
-                    payload = b64
-                im_bytes = base64.b64decode(payload)
-                nparr = np.frombuffer(im_bytes, np.uint8)
-                img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-                if img is None:
-                    return {"ok": False, "error": "decode failed"}
-                with self.lock:
-                    self.last_saved_frames[use_idx - 1] = img
-                ok = cv2.imwrite(str(target), img, [cv2.IMWRITE_PNG_COMPRESSION, 0])
-                data_url = f"data:image/png;base64,{payload}"
-                if not ok:
-                    return {"ok": False, "error": "cv2.imwrite failed"}
-                return {"ok": True, "path": str(target), "data_url": data_url}
-
-            # Otherwise, use latest server-side frame
-            with self.lock:
-                lf = None if self.last_frame is None else self.last_frame.copy()
-                self.last_saved_frames[use_idx - 1] = lf
-            if lf is None:
-                return {"ok": False, "error": "No frame available"}
-
-            # Write a PNG to preserve quality for calibration images
-            ok = cv2.imwrite(str(target), lf, [cv2.IMWRITE_PNG_COMPRESSION, 3])
-            if not ok:
-                return {"ok": False, "error": "cv2.imwrite failed"}
-
-            # Also return an in-memory JPEG data URL for immediate UI preview
-            ok_enc, buf = cv2.imencode(".jpg", lf, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
-            if ok_enc:
-                data_url = "data:image/jpeg;base64," + base64.b64encode(buf).decode("utf-8")
-            else:
-                data_url = ""
-
-            return {"ok": True, "path": str(target), "data_url": data_url}
-        except Exception as e:
-            logger.exception("[API.save_frame] Error: %s", e)
-            return {"ok": False, "error": str(e)}
-
-    def save_json(self, content: str, filename: str) -> bool:
-        """Save arbitrary JSON (positions) to POSITIONS_DIR.
-
-        Expects `content` to be a JSON string. Returns True on success.
-        """
+            idx = int(idx)
+            path = POSITION_PATHS[idx]
+        except (TypeError, ValueError, IndexError):
+            return _err("idx must be 0 or 1")
         try:
-            POSITIONS_DIR.mkdir(parents=True, exist_ok=True)
-            path = POSITIONS_DIR / filename
-            data = json.loads(content)
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=4, ensure_ascii=False)
-            return True
-        except Exception as e:
-            logger.exception("[API.save_json] Error: %s", e)
-            return False
+            positions, resolution = load_positions(path)
+            validate_positions({k: list(v) for k, v in positions.items()}, idx)
+        except FileNotFoundError:
+            return _err("No saved positions", missing=True)
+        except ValueError as e:
+            return _err(f"Saved positions are not valid: {e}")
+        if width and height:
+            target = (int(width), int(height))
+        elif self._photos[idx] is not None:
+            ph, pw = self._photos[idx].shape[:2]
+            target = (pw, ph)
+        else:
+            target = self._camera.resolution()
+        scaled = scale_positions(positions, resolution, target)
+        return {"ok": True, "positions": {k: [x, y] for k, (x, y) in scaled.items()},
+                "resolution": list(target)}
 
-    def load_points(self, idx: int) -> Dict[str, Any]:
-        """Load position map JSON for image 1 or 2. Returns the 'positions' object
-        or an empty dict on failure.
-        """
-        path = POLYGON_POSITIONS_PATH_1 if idx == 0 else POLYGON_POSITIONS_PATH_2
+    def save_points(self, idx: int, positions: Dict[str, Any], width: int, height: int) -> Dict[str, Any]:
+        """Save the 27 positions of photo ``idx``, measured on a ``width x height`` image."""
         try:
-            raw = json.load(open(path, "r", encoding="utf-8"))
-            return raw.get("positions", raw)
-        except Exception:
-            logger.exception("[API.load_points] Error loading from json : %s", e)
-            return {}
+            idx = int(idx)
+            path = POSITION_PATHS[idx]
+        except (TypeError, ValueError, IndexError):
+            return _err("idx must be 0 or 1")
+        try:
+            validate_positions(positions, idx)
+            save_positions(path, positions, (int(width), int(height)))
+        except (ValueError, TypeError) as e:
+            return _err(f"Positions not saved: {e}")
+        except OSError as e:
+            return _err(f"Positions not saved: {e}")
+        return {"ok": True, "path": str(path)}
 
+    def _photos_and_positions(self):
+        if any(p is None for p in self._photos):
+            raise DetectionError("Take both photos first.")
+        positions = []
+        for idx, photo in enumerate(self._photos):
+            try:
+                positions.append(positions_for_image(POSITION_PATHS[idx], photo.shape, idx))
+            except FileNotFoundError:
+                raise DetectionError(f"Positions for photo {idx + 1} are missing. Save the points first.")
+            except ValueError as e:
+                raise DetectionError(f"Positions for photo {idx + 1} are not valid: {e}")
+        return list(self._photos), positions
+
+    # ----- colours -------------------------------------------------------------
     def color_detector(self) -> Dict[str, Any]:
-        """Run color detection using the saved images or latest frames.
+        """Detect the 54 colours in the two photos of this session."""
+        try:
+            images, positions = self._photos_and_positions()
+            result = self._detector.detect(images, positions)
+        except DetectionError as e:
+            return _err(str(e))
+        except Exception as e:  # pragma: no cover - unexpected
+            logger.exception("Colour detection failed")
+            return _err(f"Colour detection failed: {e}")
+        out = result.to_dict()
+        out["ok"] = True
+        out["calibration"] = self._detector.status()
+        return out
 
-        Returns: {ok: True, colors: detected_map, labs: lab_map, centroids: calibration}
-        or an error dict when images/positions are missing.
+    def calibrate_colors(self, mapping: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+        """Calibrate with the two photos and the colours the user confirmed."""
+        if mapping is not None and not isinstance(mapping, dict):
+            return _err("mapping must be an object")
+        try:
+            images, positions = self._photos_and_positions()
+            self._detector.calibrate(images, positions, mapping)
+        except DetectionError as e:
+            return _err(str(e))
+        except Exception as e:  # pragma: no cover - unexpected
+            logger.exception("Calibration failed")
+            return _err(f"Calibration failed: {e}")
+        return {"ok": True, "calibration": self._detector.status()}
+
+    # ----- camera ----------------------------------------------------------------
+    def set_camera_resolution(self, w: int, h: int) -> Dict[str, Any]:
+        try:
+            w, h = int(w), int(h)
+        except (TypeError, ValueError):
+            return _err("width and height must be numbers")
+        if (w, h) not in SUPPORTED_RESOLUTIONS:
+            return _err(f"Unsupported resolution {w}x{h}")
+        actual = self._camera.set_resolution(w, h)
+        return {"ok": True, "requested": [w, h], "resolution": list(actual),
+                "exact": tuple(actual) == (w, h)}
+
+    def set_stream_params(self, width: int = 640, height: int = 360,
+                          fps: int = MJPEG_FPS, quality: int = MJPEG_JPEG_QUALITY) -> Dict[str, Any]:
+        try:
+            w = max(160, min(1920, int(width)))
+            h = max(120, min(1080, int(height)))
+            fps = max(1, min(30, int(fps)))
+            quality = max(10, min(95, int(quality)))
+        except (TypeError, ValueError):
+            return _err("stream parameters must be numbers")
+        self._stream_size = (w, h)
+        self._stream_fps = fps
+        self._stream_quality = quality
+        return {"ok": True, "width": w, "height": h, "fps": fps, "quality": quality}
+
+    def switch_camera(self) -> Dict[str, Any]:
+        ok = self._camera.open_next()
+        w, h = self._camera.resolution()
+        if not ok:
+            return _err("No camera found", index=self._camera.index)
+        return {"ok": True, "index": self._camera.index, "resolution": [w, h]}
+
+    # ----- robot -----------------------------------------------------------------
+    def connect_arduino(self) -> Dict[str, Any]:
+        if not self._motion_lock.acquire(blocking=False):
+            return _err("The robot is busy")
+        try:
+            status = self._motors.connect()
+        finally:
+            self._motion_lock.release()
+        return {"ok": status.connected, "status": status.to_dict(),
+                **({} if status.connected else {"error": "No robot found; running in simulated mode"})}
+
+    def set_move_duration(self, ms: int) -> Dict[str, Any]:
+        try:
+            ms = int(ms)
+        except (TypeError, ValueError):
+            return _err("duration must be a number")
+        ms = max(MIN_MOVE_DURATION_MS, min(MAX_MOVE_DURATION_MS, ms))
+        with self._motion_lock:  # wait for a running sequence
+            try:
+                stored = self._motors.set_move_duration(ms)
+            except MotorError as e:
+                return _err(str(e), move_duration_ms=self._motors.move_duration_ms)
+        return {"ok": True, "move_duration_ms": stored, "step_delay_us": self._motors.step_delay_us}
+
+    def send_sequence(self, moves: str) -> Dict[str, Any]:
+        """Run moves on the robot and update the cube state.
+
+        Answers ``{"ok": True, "simulated": bool, "moves": [...]}``. When the
+        robot does not confirm, ``ok`` is False and the cube state is left as
+        only advanced by the moves the robot confirmed before the error
+        (``confirmed_moves``). Moves sent in the same line as the failing one
+        may or may not have been done: check the cube.
         """
         try:
-            pos1 = self.load_points(0)
-            pos2 = self.load_points(1)
-            if not pos1 or not pos2:
-                return {"ok": False, "error": "Positions files missing or empty (positions1.json/positions2.json)"}
-            
-            # prefer saved frames (images saved by the UI) otherwise fallback to last_frame
-            with self.lock:
-                img1 = self.last_saved_frames[0] if len(self.last_saved_frames) > 0 else None
-                img2 = self.last_saved_frames[1] if len(self.last_saved_frames) > 1 else None
-                if img1 is None and self.last_frame is not None:
-                    img1 = self.last_frame.copy()
-                if img2 is None and self.last_frame is not None:
-                    img2 = self.last_frame.copy()
+            tokens = cube_model.parse_moves(str(moves))
+        except ValueError as e:
+            return _err(str(e))
+        if not self._motion_lock.acquire(blocking=False):
+            return _err("The robot is busy")
+        try:
+            try:
+                physical = self._motors.send_sequence(tokens)
+            except MotorError as e:
+                logger.warning("Robot error: %s", e)
+                done = tokens[:e.confirmed]
+                if done:
+                    self._solver.cube_state.apply_sequence(" ".join(done))
+                return _err(str(e), confirmed_moves=done)
+            self._solver.cube_state.apply_sequence(" ".join(tokens))
+        finally:
+            self._motion_lock.release()
+        return {"ok": True, "simulated": not physical and bool(tokens), "moves": tokens}
 
-            if img1 is None or img2 is None:
-                return {"ok": False, "error": "Could not load images for detection"}
+    def test_motors(self) -> Dict[str, Any]:
+        if not self._motion_lock.acquire(blocking=False):
+            return _err("The robot is busy")
+        try:
+            if not self._motors.connected:
+                return _err("The robot is not connected", simulated=True)
+            self._motors.test_all_motors()
+        except MotorError as e:
+            return _err(str(e))
+        finally:
+            self._motion_lock.release()
+        return {"ok": True}
 
-            det, labs = self.detector.detect_images(img1_path=IMG1_PATH, pos1=pos1, img2_path=IMG2_PATH, pos2=pos2,
-                                                   just_detections=False, img1=img1, img2=img2, use_gray_world=True)
+    def scramble(self, num_moves: int = 20) -> Dict[str, Any]:
+        """A random scramble (not executed; the page runs it move by move)."""
+        try:
+            n = max(1, min(MAX_SCRAMBLE_MOVES, int(num_moves)))
+        except (TypeError, ValueError):
+            return _err("num_moves must be a number")
+        moves = self._motors.scramble(n)
+        return {"ok": True, "moves": " ".join(moves)}
 
-            return {"ok": True, "colors": det, "labs": labs, "centroids": self.detector.centroids_lab}
-        except Exception as e:
-            logger.exception("[API.color_detector] Error detecting: %s", e)
-            return {"ok": False, "colors": {}}
+    # ----- cube state and solving -----------------------------------------------
+    def _state_dict(self) -> Dict[str, Any]:
+        cs = self._solver.cube_state
+        return {"facelets": cs.face_status, "color_str": cs.color_status, "solved": cs.is_solved()}
 
-    def calibrate_colors(self, face_to_color_validate : Dict[str,str]) -> bool:
-        """Wrapper to call detector.calibrate_from_detection with a validated map
-        from the frontend. Expects a dict mapping label->color_letter.
-        Returns True on successful calibration.
+    def solve(self, mapping: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+        """Solve a scanned mapping (``{'U1': 'B', ...}``) or, without one, the current state.
+
+        A scanned mapping becomes the new cube state when it is valid. When it
+        is not, ``error`` is a short message for the user and ``labels`` the
+        scanner points to check.
         """
+        if mapping is not None and not isinstance(mapping, dict):
+            return _err("mapping must be an object")
+        ok, message = self._solver.solve(mapping)
+        if not ok:
+            return _err(message, labels=list(self._solver.last_problem), **self._state_dict())
+        return {"ok": True, "message": message, "solution": self._solver.cube_state.solution,
+                **self._state_dict()}
+
+    def pattern_moves(self, pattern: str) -> Dict[str, Any]:
+        """Moves from the current state to ``solved + pattern``."""
         try:
-            if face_to_color_validate == None:
-                logger.error("Face to color map is null")
-                return False
-            centroids = self.detector.calibrate_from_detection(face_to_color_validate)
-            if centroids == None:
-                logger.error("Error calibrating colors")
-                return False
-            logger.info("Centroids detected: %s", centroids)
-            return True
-        except Exception as e:
-            logger.exception("[API.calibrate_colors] Error calibrating colors: %s", e)
-            return False
+            cube_model.parse_moves(str(pattern))
+        except ValueError as e:
+            return _err(str(e))
+        ok, result = self._solver.moves_to_pattern(str(pattern))
+        if not ok:
+            return _err(result)
+        return {"ok": True, "moves": result}
 
-    def set_camera_resolution(self, w: int, h: int) -> bool:
-        """Try to set camera capture resolution at runtime. Returns True on
-        success. Also updates CAMERA_RESOLUTION global for consistency.
-        """
+    def get_cube_state(self) -> Dict[str, Any]:
+        return {"ok": True, **self._state_dict()}
+
+    def reset_cube_state(self) -> Dict[str, Any]:
+        """Tell the program the physical cube is solved (nothing moves)."""
+        self._solver.cube_state.reset_state()
+        return {"ok": True, **self._state_dict()}
+
+    # ----- shutdown --------------------------------------------------------------
+    def shutdown(self) -> Dict[str, Any]:
+        """Stop the threads, release the camera and the robot, close the window."""
+        if not self._running:
+            return {"ok": True}
+        self._running = False
+        with self._stream_cond:
+            self._stream_cond.notify_all()
+        if self._server is not None:
+            self._server.shutdown()
+        self._camera.release()
         try:
-            if self.camera and self.camera.cap:
-                try:
-                    self.camera.cap.set(cv2.CAP_PROP_FRAME_WIDTH, w)
-                    self.camera.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
-                    self.camera.cap.set(cv2.CAP_PROP_FPS, 30)
-                    
-                    CAMERA_RESOLUTION[0] = w
-                    CAMERA_RESOLUTION[1] = h
-                    logger.info(f"[API] set_camera_resolution to {w}x{h}")
-                    return True
-                except Exception as e:
-                    logger.exception("[API.set_camera_resolution] error applying to cap: %s", e)
-                    return False
-            return False
-        except Exception as e:
-            logger.exception("[API.set_camera_resolution] exception: %s", e)
-            return False
-
-    def set_move_duration(self, ms: int) -> bool:
-        """Frontend-facing setter for animation/motor move duration (ms).
-        Stores value locally and forwards to MotorController if available.
-        """
-        try:
-            ms_int = max(10, int(ms))
-            self.move_duration_ms = ms_int
-            logger.info(f"[API] move_duration set to {ms_int} ms")
-            if hasattr(self.motor_controller, "set_move_duration"):
-                try:
-                    self.motor_controller.set_move_duration(ms_int)
-                except Exception:
-                    pass
-            return True
-        except Exception as e:
-            logger.exception("[API.set_move_duration] error: %s", e)
-            return False
-
-    def send_sequence(self, move: str, physical:bool = True) -> bool:
-        """
-        Apply a move string to the internal cube state and optionally send
-        it to the physical motor controller. Blocking on motor ack when
-        `physical=True`.
-        """
-        try:
-            with self.lock:
-                try:
-                    cs = self.cube_solver.cube_state
-                    if getattr(cs, "cubie_cube", None) is None:
-                        try:
-                            cs._sync_from_face_status()
-                        except Exception:
-                            pass
-                except Exception:
-                    pass
-
-                try:
-                    if len(move) > 2:
-                        self.cube_solver.cube_state.apply_sequence(move)
-                    else:
-                        self.cube_solver.cube_state.move(move)
-                except Exception as e:
-                    logger.exception("[API.send_sequence] Error applying move in backend: %s", e)
-                    return False
-            
-            if physical:
-                self.motor_controller._write_line(move)
-                ok = self.motor_controller._wait_for_ok(OK_TIMEOUT)
-                if not ok:
-                    logger.warning("No OK for move %s", move)
-                    return False
-
-            return True
-        except Exception as e:
-            logger.exception("[API.send_sequence] Exception: %s", e)
-            return False
-
-    def scramble(self, num_moves: int = 15) -> str:
-        """ Return a scramble sequence generated by MotorController (string). """
-        try:
-            moves = self.motor_controller.scramble(num_moves)
-            move = " ".join(moves)
-            logger.info("Scramble: %s", move)
-            return move
-        except Exception:
-            logger.exception("[API.scramble] Error scrambling the cube : ",e)
-            return ""
-
-
-    def solve(self, face_to_color: dict = None) -> Dict[str, Any]:
-        """ High-level solve using detected/calibrated face->color mapping.
-        Returns structured result containing solution and internal face/status
-        or an error dict on failure. """
-        try:
-            valid, issue = self.cube_solver.solve(face_to_color)
-            logger.info("Solve result valid: %s issue: %s", valid, issue)
-            if valid:
-                return {
-                    "ok": True,
-                    "solution": self.cube_solver.cube_state.solution,
-                    "color_str": self.cube_solver.cube_state.color_status,
-                    "facelets": self.cube_solver.cube_state.face_status,
-                }
-            else:
-                self.cube_solver.cube_state.solution = ""
-                return {
-                    "ok": False,
-                    "error": str(issue),
-                    "color_str": self.cube_solver.cube_state.color_status,
-                    "facelets": self.cube_solver.cube_state.face_status,
-                }
-        except Exception as e:
-            return {"ok": False, "error": str(e), "debug": {"exception": str(e)}}
-
-    def connect_arduino(self) -> bool:
-        """Proxy to motor_controller.connect()."""
-        return self.motor_controller.connect()
-
-    def test_motors(self) -> bool:
-        """Proxy to MotorController.test_all_motors(); returns False on error."""
-        try:
-            return self.motor_controller.test_all_motors()
-        except Exception:
-            logger.exception("[API.test_motors] Error testing motors: %s",e)
-            return False
-
-    def switch_camera(self) -> bool:
-        """Switch to next available camera (wraps CameraController.switch_camera)."""
-        try:
-            return bool(self.camera.switch_camera())
-        except Exception:
-            logger.exception("[API.switch_camera] Error switching camera : %s",e)
-            return False
-
-    def reset_cube_state(self):
-        """Reset internal cube state used by solver."""
-        try:
-            self.cube_solver.cube_state.reset_state()
-        except Exception as e:
-            logger.exception("[API.reset_cube_state] Cube cannot be reseted : %s",e)
-
-    def shutdown(self):
-        """Gracefully stop background threads, release camera and shut down the
-        Flask server. Also attempts to close the pywebview window.
-        """
-        self.running = False
-        try:
-            self.camera.release()
-        except Exception:
+            self._motors.disconnect()
+        except Exception:  # pragma: no cover
             pass
+        closer = self._window_closer or _close_webview_window
         try:
-            if hasattr(self, "_flask_thread") and self._flask_thread:
-                self._flask_thread.shutdown()
-        except Exception:
+            closer()
+        except Exception:  # pragma: no cover - no window in tests
             pass
+        return {"ok": True}
 
-        # close webview window if possible
-        try:
-            webview.windows[0].destroy()
-        except Exception:
-            pass
 
+def _close_webview_window() -> None:  # pragma: no cover - needs a GUI
+    import webview
+    for w in list(webview.windows):
+        w.destroy()

@@ -1,0 +1,67 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    name: Python ${{ matrix.python }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: System libraries for OpenCV
+        run: sudo apt-get update && sudo apt-get install -y libgl1 libglib2.0-0
+      # --locked fails if uv.lock does not match pyproject.toml.
+      - name: Install
+        run: uv sync --locked --python ${{ matrix.python }}
+      - name: Lint
+        run: uv run --python ${{ matrix.python }} ruff check src tests
+      # Includes the firmware tests, which build an emulator with g++.
+      - name: Tests
+        run: uv run --python ${{ matrix.python }} pytest
+
+  page:
+    name: Page (JavaScript)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: System libraries for OpenCV
+        run: sudo apt-get update && sudo apt-get install -y libgl1 libglib2.0-0
+      - name: Install
+        run: |
+          uv sync --locked --no-dev
+          npm ci
+      - name: Syntax check
+        run: for f in src/templates/js/*.js; do node --check "$f"; done
+      - name: Tests
+        run: npm test
+        # The test uses the Python in .venv that uv sync created.
+        env:
+          REQUIRE_PAGE_TESTS: "1"
+
+  firmware:
+    name: Firmware compiles for the Arduino Mega
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: arduino/setup-arduino-cli@v2
+      - name: Install the AVR core
+        run: |
+          arduino-cli core update-index
+          arduino-cli core install arduino:avr
+      - name: Compile
+        run: arduino-cli compile --fqbn arduino:avr:mega --warnings all src/arduino/controller

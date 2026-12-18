@@ -1,0 +1,55 @@
+# Dependencies and tools, managed with uv (https://docs.astral.sh/uv/).
+#
+#   uv sync                  install everything into .venv (Python, app and dev tools)
+#   uv run python src/main.py
+#   uv run pytest
+#
+# The app is run from source and is not installed as a package (package = false).
+
+[project]
+name = "rubiks-cube-solver"
+version = "2.0.0"
+description = "Desktop app that scans a Rubik's cube with a camera and solves it with a robot (Arduino Mega + RAMPS 1.4)."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10,<3.14"
+dependencies = [
+    # GPL-2.0, installed from PyPI as a separate package (see THIRD_PARTY_NOTICES.md).
+    "kociemba>=1.2.1,<2",
+    "numpy>=1.24,<3",
+    "opencv-python>=4.8,<6",
+    "flask>=3.0,<4",
+    "pyserial>=3.5,<4",
+    "pywebview>=6.0,<7",
+    # On Linux pywebview needs a toolkit for the window. Qt (PySide6, LGPL-3.0)
+    # comes as a wheel, so `uv sync` is enough; Windows (Edge WebView2) and
+    # macOS (WebKit) use what the system already has.
+    "pywebview[pyside6]>=6.0,<7; sys_platform == 'linux'",
+    # Faster JPEG encoding for the camera preview. It needs the libjpeg-turbo
+    # system library; without it the app uses OpenCV instead.
+    "PyTurboJPEG>=1.7,<3",
+]
+
+[dependency-groups]
+# Installed by `uv sync` by default; `uv sync --no-dev` leaves it out.
+dev = [
+    "pytest>=8,<10",
+    "ruff>=0.6",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "tests"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+src = ["src", "tests"]
+extend-exclude = ["node_modules", ".venv"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W"]

@@ -17,8 +17,13 @@ Responsibilities
 
 Public API (attached to window)
 - window.showSettingsView()        -> Build and show settings panel (main entry)
-- window.setArduinoStatus(bool)    -> Update Arduino connection indicator
-- window.setCalibratedStatus(bool) -> Update calibration indicator
+- window.setArduinoStatus(status)  -> Update the robot indicator (status from get_status)
+- window.setCalibratedStatus(cal)  -> Update the colour calibration indicator
+- window.refreshStatus()           -> Ask the backend for its status and update both
+
+At start-up (once pywebview is ready) the saved resolution, move duration and
+U setting are applied, so they work without opening this panel, and the
+status bar is refreshed every few seconds.
 
 Design notes / behaviour
 - Settings are stored under localStorage key "rubik_app_settings" as JSON.
@@ -50,10 +55,15 @@ Copyright (c) 2025 Facundo Gauna & Ulises Carnevale. MIT License.
     theme: "dark",
     useRealU: false
   };
+  // Same limits as config.py (MIN/MAX_MOVE_DURATION_MS).
+  const MIN_DURATION_MS = 100;
+  const MAX_DURATION_MS = 5000;
+  const STATUS_POLL_MS = 3000;
+  const REPOSITORY = "https://github.com/Facundo-Gauna/Rubik-s-Cube-Solver";
 
   // Supported streaming/base resolutions presented in the UI.
   const RESOLUTIONS = ["1920x1080", "1280x720", "960x540"];
-  const DEBOUNCE_DELAY_MS = 1000; // debounce for sending duration updates
+  const DEBOUNCE_DELAY_MS = 400; // debounce for sending duration updates
 
   /* ---------------------- Utilities ---------------------- */
   // Small DOM helpers used throughout the module.
@@ -115,27 +125,47 @@ Copyright (c) 2025 Facundo Gauna & Ulises Carnevale. MIT License.
   }
 
   /* ---------------------- Status Updaters (public) ---------------------- */
-  // Simple helpers that update status indicators on the page. They are
-  // intentionally tolerant: if the elements don't exist the call is a no-op.
-  function setArduinoStatus(connected) {
-    const statusArdDot = document.getElementById("status-arduino-dot");
-    const statusArdText = document.getElementById("status-arduino-text");
-    if (statusArdDot && statusArdText) {
-      statusArdDot.style.backgroundColor = connected ? "rgba(22, 210, 41, 0.49)"  : "rgba(210, 22, 22, 0.49)";
-      statusArdText.textContent = connected ? "Arduino Connected" : "Arduino Disconnected";
-    } else {
-      console.warn("setArduinoStatus: status elements not found.");
-    }
+  const GOOD = "rgba(22, 210, 41, 0.49)";
+  const BAD = "rgba(210, 22, 22, 0.49)";
+  const WARN = "rgba(230, 170, 20, 0.6)";
+
+  function setDot(dotId, textId, color, text) {
+    const dot = document.getElementById(dotId);
+    const label = document.getElementById(textId);
+    if (dot) dot.style.backgroundColor = color;
+    if (label) label.textContent = text;
   }
 
-  function setCalibratedStatus(calibrated) {
-    const statusCalDot = document.getElementById("status-calibrated-dot");
-    const statusCalText = document.getElementById("status-calibrated-text");
-    if (statusCalDot && statusCalText) {
-      statusCalDot.style.backgroundColor = calibrated ? "rgba(22, 210, 41, 0.49)" : "rgba(210, 22, 22, 0.49)";
-      statusCalText.textContent = calibrated ? "Cube Calibrated" : "Cube Not Calibrated";
-    } else {
-      console.warn("setCalibratedStatus: status elements not found.");
+  // `status` is the "arduino" object of get_status(), or a boolean.
+  function setArduinoStatus(status, connecting = false) {
+    if (typeof status === "boolean") status = { connected: status };
+    status = status || {};
+    if (connecting) return setDot("status-arduino-dot", "status-arduino-text", WARN, "Connecting to Arduino...");
+    if (!status.connected) return setDot("status-arduino-dot", "status-arduino-text", BAD, "Arduino not connected (simulation)");
+    if (status.firmware === "v2") return setDot("status-arduino-dot", "status-arduino-text", GOOD, "Arduino connected");
+    setDot("status-arduino-dot", "status-arduino-text", WARN, "Arduino connected (old firmware: update it)");
+  }
+
+  // `cal` is the "calibration" object of get_status(), or a boolean.
+  function setCalibratedStatus(cal) {
+    if (typeof cal === "boolean") cal = { calibrated: cal };
+    cal = cal || {};
+    if (!cal.calibrated) return setDot("status-calibrated-dot", "status-calibrated-text", BAD, "Colors not calibrated");
+    if (cal.needs_recalibration) return setDot("status-calibrated-dot", "status-calibrated-text", WARN, "Calibrate colors again");
+    setDot("status-calibrated-dot", "status-calibrated-text", GOOD, "Colors calibrated");
+  }
+
+  async function refreshStatus() {
+    try {
+      const api = await window.whenApiReady();
+      const st = await api.get_status();
+      if (!st || !st.ok) return null;
+      setArduinoStatus(st.arduino, st.connecting);
+      setCalibratedStatus(st.calibration);
+      return st;
+    } catch (e) {
+      console.warn("get_status failed:", e);
+      return null;
     }
   }
 
@@ -194,7 +224,7 @@ Copyright (c) 2025 Facundo Gauna & Ulises Carnevale. MIT License.
             <div class="vel-row">
               <button id="vel-minus" class="vel-small" type="button" aria-label="Decrease velocity">-</button>
               <div class="vel-pill">
-                <input id="vel-slider" type="range" min="50" max="1200" step="10" />
+                <input id="vel-slider" type="range" min="100" max="2000" step="10" />
                 <div class="vel-center">
                   <div class="vel-name">Rotation Velocity</div>
                   <div class="vel-value" id="vel-value">--</div>
@@ -249,11 +279,51 @@ Copyright (c) 2025 Facundo Gauna & Ulises Carnevale. MIT License.
     `;
   }
 
+  /* ---------------------- Backend settings ---------------------- */
+  function clampDuration(ms) {
+    const n = Math.round(Number(ms));
+    if (!Number.isFinite(n)) return DEFAULTS.durationMs;
+    return Math.min(MAX_DURATION_MS, Math.max(MIN_DURATION_MS, n));
+  }
+
+  // The animation and the robot use the same duration per quarter turn.
+  async function sendDuration(ms) {
+    const value = clampDuration(ms);
+    // rubik is null when the 3D view could not start (no WebGL).
+    if (window.rubik) {
+      try { window.rubik.setMoveDuration(value); } catch (e) { console.warn("rubik.setMoveDuration error:", e); }
+    }
+    try {
+      const api = await window.whenApiReady();
+      const res = await api.set_move_duration(value);
+      if (res && !res.ok) console.warn("set_move_duration:", res.error);
+    } catch (e) {
+      console.warn("set_move_duration failed:", e);
+    }
+  }
+  const sendDurationDebounced = debounce(sendDuration, DEBOUNCE_DELAY_MS);
+
+  async function applyResolution(resText) {
+    const [w, h] = String(resText || DEFAULTS.resolution).split("x").map(Number);
+    try {
+      const api = await window.whenApiReady();
+      const res = await api.set_camera_resolution(w, h);
+      if (!res || !res.ok) {
+        console.warn("set_camera_resolution:", res && res.error);
+        return;
+      }
+      if (!res.exact) console.warn(`The camera gives ${res.resolution.join("x")} instead of ${w}x${h}`);
+      if (window.setBaseResolution) await window.setBaseResolution(res.resolution[0], res.resolution[1]);
+    } catch (e) {
+      console.warn("Resolution change error:", e);
+    }
+  }
+
   /* ---------------------- Main: showSettingsView (builds HTML + wires handlers) ---------------------- */
   function showSettingsView() {
     // Stop preview loop (if running in other modules) so camera connection isn't
     // double-used while settings are open.
-    window.stopPreviewLoopCam();
+    if (window.stopPreviewLoopCam) window.stopPreviewLoopCam();
 
     if (!findPanelElements()) {
       console.error("settings: missing panel-title or panel-content elements");
@@ -298,14 +368,7 @@ Copyright (c) 2025 Facundo Gauna & Ulises Carnevale. MIT License.
         resBtns.forEach(x => x.classList.remove("selected"));
         btn.classList.add("selected");
         setSetting("resolution", btn.dataset.res);
-        try {
-          const [w, h] = btn.dataset.res.split("x").map(Number);
-          await window.pywebview.api.set_camera_resolution(w, h);
-          // update global base resolution helper used by other UI modules
-          window.setBaseResolution(Number(w), Number(h));
-        } catch (e) {
-          console.warn("Resolution change handler error:", e);
-        }
+        await applyResolution(btn.dataset.res);
       });
     }
 
@@ -313,51 +376,29 @@ Copyright (c) 2025 Facundo Gauna & Ulises Carnevale. MIT License.
     // Duration is stored in ms. We reflect the saved value in the slider and
     // propagate changes to both the front-end Rubik controller and the
     // backend via a debounced call to avoid spamming the API.
-    let dur = Math.max(10, Number(getSetting("durationMs") || DEFAULTS.durationMs));
-
-    if (velSlider) velSlider.value = dur;
+    let dur = clampDuration(getSetting("durationMs"));
+    if (velSlider) {
+      velSlider.min = String(MIN_DURATION_MS);
+      velSlider.max = "2000";
+      velSlider.value = dur;
+    }
     if (velValueEl) velValueEl.textContent = `${dur} ms`;
 
-    const sendDurationToBackend = debounce((ms) => {
-      try { rubik.setMoveDuration(ms); } catch (e) { console.warn("rubik.setMoveDuration error:", e); }
-      try {
-        window.pywebview.api.set_move_duration(ms).catch(e => console.warn("set_move_duration error:", e));
-      } catch (err) {
-        console.warn("set_move_duration call failed:", err);
-      }
-    }, DEBOUNCE_DELAY_MS);
-
-    function setDuration(ms, sendImmediately = false) {
-      dur = Math.min(10000, Math.max(10, Math.round(ms)));
+    function setDuration(ms) {
+      dur = clampDuration(ms);
       if (velSlider) velSlider.value = dur;
       if (velValueEl) velValueEl.textContent = `${dur} ms`;
       setSetting("durationMs", dur);
-      try { rubik.setMoveDuration(dur); } catch (e) { console.warn("rubik.setMoveDuration error:", e); }
-      if (sendImmediately) {
-        // clear any pending debounce and trigger immediately
-        sendDurationToBackend.clear && sendDurationToBackend.clear();
-        sendDurationToBackend(dur);
-      } else {
-        sendDurationToBackend(dur);
-      }
+      sendDurationDebounced(dur);
     }
-
-    // initialize control with stored value and send initial update
-    setDuration(dur,true);
-
 
     if (velSlider) {
-      on(velSlider, "input", (e) => {
-        const ms = Number(e.target.value);
-        if (velValueEl) velValueEl.textContent = `${ms} ms`;
-        sendDurationToBackend(ms);
-      });
+      // while dragging only the label changes; the value is sent when released
+      on(velSlider, "input", (e) => { if (velValueEl) velValueEl.textContent = `${e.target.value} ms`; });
       on(velSlider, "change", (e) => setDuration(Number(e.target.value)));
-      on(velSlider, "mouseup", () => setDuration(Number(velSlider.value), true));
-      on(velSlider, "touchend", () => setDuration(Number(velSlider.value), true));
     }
-    if (velMinus) on(velMinus, "click", () => setDuration(dur - 50, true));
-    if (velPlus) on(velPlus, "click", () => setDuration(dur + 50, true));
+    if (velMinus) on(velMinus, "click", () => setDuration(dur - 50));
+    if (velPlus) on(velPlus, "click", () => setDuration(dur + 50));
 
     // -------- gallery slider (pattern gallery timing) --------
     window.galleryMs =  Number(getSetting("galleryDisplayMs") || DEFAULTS.galleryDisplayMs);
@@ -399,8 +440,8 @@ Copyright (c) 2025 Facundo Gauna & Ulises Carnevale. MIT License.
     if (resetBtn) {
       on(resetBtn, "click", async () => {
         try {
+          if (!window.canStartAction()) return;
           await rubik.resetCube();
-          window.setCalibratedStatus(false);
         } catch (e) {
           console.error("Reset error:", e);
           alert("Error resetting the cube: " + e);
@@ -411,20 +452,21 @@ Copyright (c) 2025 Facundo Gauna & Ulises Carnevale. MIT License.
     // -------- arduino connect --------
     if (arduinoBtn) {
       on(arduinoBtn, "click", async () => {
+        if (!window.canStartAction()) return;
+        arduinoBtn.disabled = true;
+        arduinoBtn.textContent = "Connecting...";
+        setArduinoStatus(null, true);
         try {
-          arduinoBtn.disabled = true;
-          arduinoBtn.textContent = "Connecting...";
-          const ok = await window.pywebview.api.connect_arduino();
-          setArduinoStatus(ok);
-          arduinoBtn.textContent = ok ? "Arduino Connected" : "Try connect Arduino";
+          const res = await window.pywebview.api.connect_arduino();
+          arduinoBtn.textContent = res && res.ok ? "Arduino connected" : "Not found";
+          if (res && res.ok) await sendDuration(getSetting("durationMs"));
         } catch (e) {
           console.error("connect_arduino error:", e);
-          alert("Error connecting Arduino: " + e);
-          setArduinoStatus(false);
-          arduinoBtn.textContent = "Try connect Arduino";
+          arduinoBtn.textContent = "Not found";
         } finally {
+          await refreshStatus();
           arduinoBtn.disabled = false;
-          setTimeout(() => { arduinoBtn.textContent = "Connect Arduino"; }, 1200);
+          setTimeout(() => { arduinoBtn.textContent = "Connect Arduino"; }, 1500);
         }
       });
     }
@@ -432,17 +474,17 @@ Copyright (c) 2025 Facundo Gauna & Ulises Carnevale. MIT License.
     // -------- camera switch --------
     if (camBtn) {
       on(camBtn, "click", async () => {
+        camBtn.disabled = true;
         try {
-          camBtn.disabled = true;
-          const ok = await window.pywebview.api.switch_camera();
-          camBtn.textContent = ok ? "Camera switched" : "Switch failed";
+          const res = await window.pywebview.api.switch_camera();
+          camBtn.textContent = res && res.ok ? `Camera ${res.index}` : "No camera found";
+          if (res && res.ok) await applyResolution(getSetting("resolution"));
         } catch (e) {
           console.error("switch_camera error:", e);
-          alert("Error switching camera: " + e);
-          camBtn.textContent = "Switch Camera";
+          camBtn.textContent = "Switch failed";
         } finally {
           camBtn.disabled = false;
-          setTimeout(() => { camBtn.textContent = "Switch Camera"; }, 1400);
+          setTimeout(() => { camBtn.textContent = "Switch Camera"; }, 1500);
         }
       });
     }
@@ -450,36 +492,29 @@ Copyright (c) 2025 Facundo Gauna & Ulises Carnevale. MIT License.
     // -------- test motors --------
     if (testBtn) {
       on(testBtn, "click", async () => {
+        if (!window.canStartAction()) return;
+        window.appMode = window.AppModes.TESTING;
+        testBtn.disabled = true;
+        testBtn.textContent = "Testing...";
         try {
-          if (!arduinoBtn || arduinoBtn.disabled) {
-            alert("Please connect the Arduino first.");
-            return;
-          }
-          if (customApply) customApply.disabled = true;
-          if (customCancel) customCancel.disabled = true;
-          rubik.turnKeys(false);
-          const prev = window.bottom_active;
-          window.bottom_active = -1; // block other interactions while testing
-          const ok = await window.pywebview.api.test_motors();
-          if (!ok) alert("Error during motors test. Please check the connections.");
-          else alert("Motors test completed successfully.");
-          window.bottom_active = prev;
-          rubik.turnKeys(true);
+          const res = await window.pywebview.api.test_motors();
+          if (res && res.ok) alert("Motor test finished. Each motor turned once and back.");
+          else if (res && res.simulated) alert("Connect the Arduino first.");
+          else alert("Motor test failed: " + ((res && res.error) || "unknown error") + ". Check the connections.");
         } catch (e) {
-          alert("Error during motors test: " + e);
+          alert("Motor test failed: " + e);
         } finally {
-          if (customApply) customApply.disabled = false;
-          if (customCancel) customCancel.disabled = false;
-          setTimeout(() => rubik.turnKeys(false), 20);
+          window.appMode = window.AppModes.IDLE;
+          testBtn.disabled = false;
+          testBtn.textContent = "Test Motors";
         }
       });
     }
 
-    // -------- U move Activation (local preference) --------
-    // The U-toggle is an entirely local preference stored in settings and used
-    // by the UI logic (does not require backend changes).
-    window.UsageU = Boolean(getSetting("useRealU"));
-
+    // -------- U move display (local preference) --------
+    // OFF (default): the 3D cube shows each U as the 13 moves the robot really
+    // makes, because the robot has no U motor. ON: U is shown as one turn.
+    // The robot does the same thing in both cases.
     if (uBtn) {
       function updateUToggleUI() {
         uBtn.setAttribute("aria-pressed", window.UsageU ? "true" : "false");
@@ -498,7 +533,7 @@ Copyright (c) 2025 Facundo Gauna & Ulises Carnevale. MIT License.
       // toggle handler (pure local preference change)
       on(uBtn, "click", (ev) => {
         try {
-          if(rubik.busy || rubik.sequenceRunning) return;
+          if (!rubik.idle) return;
           window.UsageU = !window.UsageU;
           setSetting("useRealU", window.UsageU);
           updateUToggleUI();
@@ -509,7 +544,6 @@ Copyright (c) 2025 Facundo Gauna & Ulises Carnevale. MIT License.
     }
 
     // -------- info / github -> open repository in a new tab/window --------
-    const REPOSITORY = "https://github.com/Facruck3/-Rubik-s-Cube-Solver-San-Jose";
     if (infoBtn) on(infoBtn, "click", () => { try { window.open(REPOSITORY, "_blank"); } catch (e) { location.href = REPOSITORY; } });
 
     // -------- exit -> request Python backend to shutdown application --------
@@ -528,12 +562,15 @@ Copyright (c) 2025 Facundo Gauna & Ulises Carnevale. MIT License.
       on(customInput, "blur", () => { setTimeout(() => rubik.turnKeys(true), 40); panelContentEl.classList.remove("typing-moves"); });
       on(customInput, "keydown", (ev) => {
         ev.stopPropagation();
-        if (ev.key === "Enter") { ev.preventDefault(); rubik.customMoves(customInput.value || ""); }
+        if (ev.key === "Enter") { ev.preventDefault(); if (window.canStartAction()) rubik.customMoves(customInput.value || ""); }
         else if (ev.key === "Escape") { ev.preventDefault(); customInput.blur(); }
       });
     }
     if (customCancel) on(customCancel, "click", () => { if (customInput) { customInput.value = ""; customInput.focus(); } });
-    if (customApply) on(customApply, "click", async () => { await rubik.customMoves(customInput ? customInput.value || "" : ""); rubik.turnKeys(false); });
+    if (customApply) on(customApply, "click", async () => {
+      if (!window.canStartAction()) return;
+      await rubik.customMoves(customInput ? customInput.value || "" : "");
+    });
   }
 
   /* ---------------------- Theme toggle button binding ---------------------- */
@@ -564,9 +601,19 @@ Copyright (c) 2025 Facundo Gauna & Ulises Carnevale. MIT License.
   window.showSettingsView = showSettingsView;
   window.setCalibratedStatus = setCalibratedStatus;
   window.setArduinoStatus = setArduinoStatus;
+  window.refreshStatus = refreshStatus;
 
-  // initialize status indicators to disconnected / not calibrated
-  setArduinoStatus(false);
+  // Saved preferences apply from the start, without opening the panel.
+  window.UsageU = Boolean(getSetting("useRealU"));
+  window.galleryMs = Number(getSetting("galleryDisplayMs") || DEFAULTS.galleryDisplayMs);
+  setArduinoStatus(null, true);
   setCalibratedStatus(false);
+
+  window.whenApiReady().then(async () => {
+    await applyResolution(getSetting("resolution"));
+    await sendDuration(getSetting("durationMs"));
+    await refreshStatus();
+    setInterval(refreshStatus, STATUS_POLL_MS);
+  });
 
 })();

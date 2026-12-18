@@ -1,4 +1,15 @@
+# Python
 myenv/
-src/__pycache__/
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+
+# Node (only used for the page tests)
+node_modules
+
+# Files the app writes while it runs
 src/templates/pictures/*
 src/positions/calibrations.json

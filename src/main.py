@@ -6,9 +6,12 @@ This module launches the pywebview-based GUI and wires the Python <-> JS API.
 
 Features & behavior:
  - Creates a single webview window hosting `templates/index.html`.
- - Supports CLI flags for debug mode, fullscreen, resizable, and window size.
- - Runs kociemba and camera logic in the API object (API is responsible for
-   exposing safe methods to the frontend).
+ - CLI flags: --debug, --fullscreen/--no-fullscreen (fullscreen is the
+   default), --resizable/--no-resize, --html, --gui (qt or gtk, Linux only).
+ - On Linux the window uses Qt (PySide6, installed by `uv sync`) when it is
+   available; the check runs before the camera and the robot are opened.
+ - Camera, preview server, solver and robot live in the API object
+   (``api.py``), which exposes the methods the page calls.
  - Provides robust startup/shutdown: ensures API.shutdown() is called on exit,
    handles SIGINT/SIGTERM, and logs exceptions.
  - Debug mode is explicitly opt-in (`--debug`)
@@ -22,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import importlib.util
 import logging
 import signal
 import sys
@@ -49,8 +53,8 @@ def create_arg_parser() -> argparse.ArgumentParser:
     )
 
     p.add_argument("--debug", action="store_true", help="Enable webview debug mode.")
-    p.add_argument("--fullscreen", action="store_true", help="Start window in fullscreen.")
-    p.set_defaults(fullscreen=True)
+    p.add_argument("--fullscreen", action=argparse.BooleanOptionalAction, default=True,
+                   help="Start in fullscreen (default). Use --no-fullscreen for a normal window.")
 
     # Explicit flags for enabling/disabling resizable mode
     p.add_argument("--resizable", dest="resizable", action="store_true", help="Allow window resizing.")
@@ -64,7 +68,46 @@ def create_arg_parser() -> argparse.ArgumentParser:
         help="HTML file to load in the webview."
     )
 
+    # Window toolkit (only matters on Linux)
+    p.add_argument(
+        "--gui",
+        choices=["qt", "gtk"],
+        default=None,
+        help="Window toolkit on Linux. Default: Qt if installed (uv sync installs it), else GTK.",
+    )
+
     return p
+
+
+def _has_module(name: str) -> bool:
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def pick_gui(requested: Optional[str] = None, platform: Optional[str] = None) -> Optional[str]:
+    """
+    Choose the pywebview backend.
+
+    Windows and macOS use the system web view, so None (pywebview's default)
+    is returned. On Linux pywebview tries GTK first and prints long errors when
+    it is missing, so Qt is chosen explicitly when it is installed.
+    Raises RuntimeError with what to install when no toolkit is available.
+    """
+    if requested:
+        return requested
+    platform = platform or sys.platform
+    if not platform.startswith("linux"):
+        return None
+    if _has_module("qtpy") and (_has_module("PySide6") or _has_module("PyQt6")):
+        return "qt"
+    if _has_module("gi"):
+        return "gtk"
+    raise RuntimeError(
+        "No window toolkit found for pywebview. Run `uv sync` in the project folder "
+        "(it installs Qt/PySide6), or see 'Installation' in README.md."
+    )
 
 
 def _install_signal_handlers(shutdown_callable):
@@ -95,7 +138,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     Supports direct CLI invocation or programmatic use via:
         main(["--fullscreen"])
-    
+
     Returns integer exit code.
     """
     args = create_arg_parser().parse_args(argv)
@@ -112,6 +155,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not html_path.exists():
         logger.error("HTML file not found: %s", html_path)
         return 2
+
+    # Check the window toolkit before the camera and the robot are opened.
+    try:
+        gui = pick_gui(args.gui)
+    except RuntimeError as e:
+        logger.error("%s", e)
+        return 4
 
     api: Optional[API] = None
     try:
@@ -145,20 +195,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "js_api": api,
             "resizable": bool(args.resizable),
             "fullscreen": bool(args.fullscreen),
+            # Size of the normal window (--no-fullscreen); the layout needs about 1024x700.
+            "width": 1280,
+            "height": 800,
+            "min_size": (1024, 700),
         }
 
         logger.info(
-            "Creating window: %s (size=%s) fullscreen=%s resizable=%s",
+            "Creating window: %s fullscreen=%s resizable=%s",
             window_url,
-            f"{create_kwargs.get('width', 'auto')}x{create_kwargs.get('height', 'auto')}",
             create_kwargs["fullscreen"],
             create_kwargs["resizable"],
         )
 
         webview.create_window(**create_kwargs)
 
-        logger.info("Starting webview (debug=%s)...", args.debug)
-        webview.start(debug=args.debug)
+        logger.info("Starting webview (gui=%s, debug=%s)...", gui or "system", args.debug)
+        webview.start(gui=gui, debug=args.debug)
 
     except SystemExit:
         # Triggered by signal handlers — normal exit path
